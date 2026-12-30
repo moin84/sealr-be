@@ -5,13 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 
-	"sealr/internal/modules/auth"
 	"sealr/internal/modules/project"
 	"sealr/internal/modules/user"
 )
@@ -39,35 +37,37 @@ type fakeProjectService struct {
 	listForActorCall int
 	lastListActor    user.User
 
+	listPage          []project.Project
+	listPageTotal     int
+	listPageErr       error
+	listPageCall      int
+	lastListPageActor user.User
+	lastListPageInput project.ListInput
+
 	getForActor      project.Project
 	getForActorErr   error
 	getForActorCall  int
 	lastGetActor     user.User
 	lastGetProjectID uuid.UUID
 
-	inviteResult          project.CreatedInvitation
-	inviteErr             error
-	inviteCall            int
-	lastInviteActor       user.User
-	lastInviteProjectID   uuid.UUID
-	lastInviteEmail       string
-	lastInviteRole        string
-	lastInvitePermissions project.Permissions
-	lastInviteExpiresAt   time.Time
-
-	redeemResult       project.RedemptionResult
-	redeemErr          error
-	redeemCall         int
-	lastRedeemCode     string
-	lastRedeemEmail    string
-	lastRedeemName     string
-	lastRedeemPassword string
+	assignmentResult project.Membership
+	assignmentErr    error
+	assignmentCalls  int
+	lastAssignment   project.Assignment
 
 	members                 []project.Membership
 	membersErr              error
 	membersCall             int
 	lastMembershipProjectID uuid.UUID
 	lastMembershipUserID    uuid.UUID
+
+	membersPage              []project.Membership
+	membersPageTotal         int
+	membersPageErr           error
+	membersPageCall          int
+	lastMembersPageActor     user.User
+	lastMembersPageProjectID uuid.UUID
+	lastMembersPageInput     project.ListInput
 }
 
 func (f *fakeProjectService) Create(_ context.Context, input project.CreateInput) (project.Project, error) {
@@ -121,50 +121,38 @@ func (f *fakeProjectService) GetForActor(_ context.Context, actor user.User, id 
 	return f.getForActor, nil
 }
 
-func (f *fakeProjectService) Invite(_ context.Context, actor user.User, projectID uuid.UUID, email, role string, permissions project.Permissions, expiresAt time.Time) (project.CreatedInvitation, error) {
-	f.inviteCall++
-	f.lastInviteActor = actor
-	f.lastInviteProjectID = projectID
-	f.lastInviteEmail = email
-	f.lastInviteRole = role
-	f.lastInvitePermissions = permissions
-	f.lastInviteExpiresAt = expiresAt
-	if f.inviteErr != nil {
-		return project.CreatedInvitation{}, f.inviteErr
-	}
-	return f.inviteResult, nil
+func (f *fakeProjectService) AssignMember(_ context.Context, _ user.User, input project.Assignment) (project.Membership, error) {
+	f.assignmentCalls++
+	f.lastAssignment = input
+	return f.assignmentResult, f.assignmentErr
 }
 
-func (f *fakeProjectService) RedeemInvitation(_ context.Context, code, email, name, password string) (project.RedemptionResult, error) {
-	f.redeemCall++
-	f.lastRedeemCode = code
-	f.lastRedeemEmail = email
-	f.lastRedeemName = name
-	f.lastRedeemPassword = password
-	if f.redeemErr != nil {
-		return project.RedemptionResult{}, f.redeemErr
-	}
-	return f.redeemResult, nil
-}
-
-func (f *fakeProjectService) GetMembership(_ context.Context, projectID, userID uuid.UUID) (project.Membership, error) {
-	f.lastMembershipProjectID = projectID
-	f.lastMembershipUserID = userID
-	for _, membership := range f.members {
-		if membership.ProjectID == projectID && membership.UserID == userID {
-			return membership, nil
-		}
-	}
-	return project.Membership{}, project.ErrMembershipNotFound
-}
-
-func (f *fakeProjectService) ListMembers(_ context.Context, projectID uuid.UUID) ([]project.Membership, error) {
+func (f *fakeProjectService) ListMembers(_ context.Context, actor user.User, projectID uuid.UUID) ([]project.Membership, error) {
 	f.membersCall++
 	f.lastMembershipProjectID = projectID
-	if f.membersErr != nil {
-		return nil, f.membersErr
+	f.lastMembershipUserID = actor.ID
+	return f.members, f.membersErr
+}
+
+func (f *fakeProjectService) ListPage(_ context.Context, actor user.User, input project.ListInput) ([]project.Project, int, error) {
+	f.listPageCall++
+	f.lastListPageActor = actor
+	f.lastListPageInput = input
+	if f.listPageErr != nil {
+		return nil, 0, f.listPageErr
 	}
-	return f.members, nil
+	return f.listPage, f.listPageTotal, nil
+}
+
+func (f *fakeProjectService) ListMembersPage(_ context.Context, actor user.User, projectID uuid.UUID, input project.ListInput) ([]project.Membership, int, error) {
+	f.membersPageCall++
+	f.lastMembersPageActor = actor
+	f.lastMembersPageProjectID = projectID
+	f.lastMembersPageInput = input
+	if f.membersPageErr != nil {
+		return nil, 0, f.membersPageErr
+	}
+	return f.membersPage, f.membersPageTotal, nil
 }
 
 func TestCreateProjectRequiresSuperAdmin(t *testing.T) {
@@ -388,61 +376,18 @@ func TestListProjectsRequiresSession(t *testing.T) {
 	if recorder.Code != http.StatusUnauthorized {
 		t.Fatalf("status = %d, want 401 (body: %s)", recorder.Code, recorder.Body)
 	}
-	if fake.listCall != 0 {
-		t.Fatalf("list called without a session: %d", fake.listCall)
+	if fake.listPageCall != 0 {
+		t.Fatalf("list called without a session: %d", fake.listPageCall)
 	}
 }
 
 func TestListProjectsReturnsProjectsWithZeroMemberCount(t *testing.T) {
 	now := time.Date(2026, 12, 25, 18, 0, 0, 0, time.UTC)
-	fake := &fakeProjectService{list: []project.Project{
+	fake := &fakeProjectService{listPage: []project.Project{
 		{ID: uuid.MustParse("33333333-3333-4333-8333-333333333333"), Name: "First", Slug: "first", Status: project.StatusActive, CreatedAt: now, UpdatedAt: now},
 		{ID: uuid.MustParse("44444444-4444-4444-8444-444444444444"), Name: "Second", Slug: "second", Status: project.StatusInactive, CreatedAt: now, UpdatedAt: now},
-	}}
-	router := newProjectRouter(&fakeAuthService{user: testUser(t)}, fake, fakeReadiness{})
-
-	recorder := doRequest(router, http.MethodGet, "/api/projects", "",
-		map[string]string{"Cookie": sessionCookieName + "=valid-token"})
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200 (body: %s)", recorder.Code, recorder.Body)
-	}
-	if fake.listCall != 1 {
-		t.Fatalf("list calls = %d, want 1", fake.listCall)
-	}
-
-	var response []struct {
-		ID          string    `json:"id"`
-		Name        string    `json:"name"`
-		Slug        string    `json:"slug"`
-		Status      string    `json:"status"`
-		CreatedAt   time.Time `json:"created_at"`
-		UpdatedAt   time.Time `json:"updated_at"`
-		MemberCount int       `json:"member_count"`
-	}
-	if err := json.NewDecoder(recorder.Body).Decode(&response); err != nil {
-		t.Fatalf("decode response: %v", err)
-	}
-	if len(response) != 2 {
-		t.Fatalf("projects length = %d, want 2", len(response))
-	}
-	first := response[0]
-	if first.ID != "33333333-3333-4333-8333-333333333333" || first.Name != "First" || first.Slug != "first" || first.Status != project.StatusActive || first.MemberCount != 0 {
-		t.Fatalf("unexpected first project: %+v", first)
-	}
-	if !first.CreatedAt.Equal(now) || !first.UpdatedAt.Equal(now) {
-		t.Fatalf("unexpected timestamps: %+v", first)
-	}
-	if response[1].Slug != "second" || response[1].Status != project.StatusInactive || response[1].MemberCount != 0 {
-		t.Fatalf("unexpected second project: %+v", response[1])
-	}
-}
-
-func TestListProjectsForActorUsesActorScopedList(t *testing.T) {
+	}, listPageTotal: 2}
 	actor := testUser(t)
-	now := time.Date(2026, 12, 25, 18, 0, 0, 0, time.UTC)
-	fake := &fakeProjectService{listForActor: []project.Project{
-		{ID: uuid.MustParse("77777777-7777-4777-8777-777777777777"), Name: "Mine", Slug: "mine", Status: project.StatusActive, CreatedAt: now, UpdatedAt: now, MemberCount: 1},
-	}}
 	router := newProjectRouter(&fakeAuthService{user: actor}, fake, fakeReadiness{})
 
 	recorder := doRequest(router, http.MethodGet, "/api/projects", "",
@@ -450,19 +395,78 @@ func TestListProjectsForActorUsesActorScopedList(t *testing.T) {
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200 (body: %s)", recorder.Code, recorder.Body)
 	}
-	if fake.lastListActor.ID != actor.ID {
-		t.Fatalf("actor = %s, want %s", fake.lastListActor.ID, actor.ID)
+	if fake.listPageCall != 1 {
+		t.Fatalf("list calls = %d, want 1", fake.listPageCall)
+	}
+	if fake.lastListPageActor.ID != actor.ID {
+		t.Fatalf("actor = %s, want %s", fake.lastListPageActor.ID, actor.ID)
 	}
 
-	var response []struct {
-		ID          string `json:"id"`
-		Name        string `json:"name"`
-		MemberCount int    `json:"member_count"`
+	var response struct {
+		Items []struct {
+			ID          string    `json:"id"`
+			Name        string    `json:"name"`
+			Slug        string    `json:"slug"`
+			Status      string    `json:"status"`
+			CreatedAt   time.Time `json:"created_at"`
+			UpdatedAt   time.Time `json:"updated_at"`
+			MemberCount int       `json:"member_count"`
+		} `json:"items"`
+		Total   int  `json:"total"`
+		Limit   int  `json:"limit"`
+		Offset  int  `json:"offset"`
+		HasMore bool `json:"has_more"`
 	}
 	if err := json.NewDecoder(recorder.Body).Decode(&response); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
-	if len(response) != 1 || response[0].Name != "Mine" || response[0].MemberCount != 1 {
+	if response.Total != 2 || response.Limit != 20 || response.Offset != 0 || response.HasMore {
+		t.Fatalf("unexpected pagination envelope: %+v", response)
+	}
+	if len(response.Items) != 2 {
+		t.Fatalf("projects length = %d, want 2", len(response.Items))
+	}
+	first := response.Items[0]
+	if first.ID != "33333333-3333-4333-8333-333333333333" || first.Name != "First" || first.Slug != "first" || first.Status != project.StatusActive || first.MemberCount != 0 {
+		t.Fatalf("unexpected first project: %+v", first)
+	}
+	if !first.CreatedAt.Equal(now) || !first.UpdatedAt.Equal(now) {
+		t.Fatalf("unexpected timestamps: %+v", first)
+	}
+	if response.Items[1].Slug != "second" || response.Items[1].Status != project.StatusInactive || response.Items[1].MemberCount != 0 {
+		t.Fatalf("unexpected second project: %+v", response.Items[1])
+	}
+}
+
+func TestListProjectsForActorUsesActorScopedList(t *testing.T) {
+	actor := testUser(t)
+	now := time.Date(2026, 12, 25, 18, 0, 0, 0, time.UTC)
+	fake := &fakeProjectService{listPage: []project.Project{
+		{ID: uuid.MustParse("77777777-7777-4777-8777-777777777777"), Name: "Mine", Slug: "mine", Status: project.StatusActive, CreatedAt: now, UpdatedAt: now, MemberCount: 1},
+	}, listPageTotal: 1}
+	router := newProjectRouter(&fakeAuthService{user: actor}, fake, fakeReadiness{})
+
+	recorder := doRequest(router, http.MethodGet, "/api/projects", "",
+		map[string]string{"Cookie": sessionCookieName + "=valid-token"})
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body: %s)", recorder.Code, recorder.Body)
+	}
+	if fake.lastListPageActor.ID != actor.ID {
+		t.Fatalf("actor = %s, want %s", fake.lastListPageActor.ID, actor.ID)
+	}
+
+	var response struct {
+		Items []struct {
+			ID          string `json:"id"`
+			Name        string `json:"name"`
+			MemberCount int    `json:"member_count"`
+		} `json:"items"`
+		Total int `json:"total"`
+	}
+	if err := json.NewDecoder(recorder.Body).Decode(&response); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if response.Total != 1 || len(response.Items) != 1 || response.Items[0].Name != "Mine" || response.Items[0].MemberCount != 1 {
 		t.Fatalf("unexpected response: %+v", response)
 	}
 }
@@ -519,7 +523,7 @@ func TestGetProjectForbidden(t *testing.T) {
 }
 
 func TestListProjectsInternalError(t *testing.T) {
-	fake := &fakeProjectService{listErr: errors.New("database unavailable")}
+	fake := &fakeProjectService{listPageErr: errors.New("database unavailable")}
 	router := newProjectRouter(&fakeAuthService{user: testUser(t)}, fake, fakeReadiness{})
 
 	recorder := doRequest(router, http.MethodGet, "/api/projects", "",
@@ -540,193 +544,54 @@ func TestProjectStatusConstants(t *testing.T) {
 
 var testProjectID = uuid.MustParse("55555555-5555-4555-8555-555555555555")
 
-func TestInviteProjectAsSuperAdmin(t *testing.T) {
+func TestAssignProjectMember(t *testing.T) {
+	path := "/api/projects/" + testProjectID.String() + "/members"
 	admin := testSuperAdmin(t, "admin@example.com", "Admin")
-	result := project.CreatedInvitation{
-		ID:            uuid.MustParse("66666666-6666-4666-8666-666666666666"),
-		ProjectID:     testProjectID,
-		Email:         "new@example.com",
-		Role:          project.RoleProjectAdmin,
-		Permissions:   project.AllPermissions(),
-		Code:          "super-admin-code",
-		Link:          "http://localhost:5173/join?code=super-admin-code",
-		CodeExpiresAt: time.Now().Add(time.Hour),
-		CreatedAt:     time.Now(),
-	}
-	fake := &fakeProjectService{inviteResult: result}
+	headers := map[string]string{"Cookie": sessionCookieName + "=valid-token", "Content-Type": "application/json"}
+	const body = `{"email":"member@example.com","role":"member","permissions":{"add":true}}`
+	fake := &fakeProjectService{assignmentResult: project.Membership{
+		ID: uuid.New(), ProjectID: testProjectID, UserID: uuid.New(),
+		UserEmail: "member@example.com", UserStatus: user.StatusPending, Role: project.RoleMember,
+		Permissions: project.MemberPermissions(false, true, false),
+	}}
 	router := newProjectRouter(&fakeAuthService{user: admin}, fake, fakeReadiness{})
-
-	recorder := doRequest(router, http.MethodPost, "/api/projects/"+testProjectID.String()+"/invitations",
-		`{"email":"new@example.com","role":"project_admin"}`,
-		map[string]string{"Cookie": sessionCookieName + "=valid-token"})
-	if recorder.Code != http.StatusCreated {
-		t.Fatalf("status = %d, want 201 (body: %s)", recorder.Code, recorder.Body)
+	response := doRequest(router, http.MethodPost, path, body, headers)
+	if response.Code != http.StatusCreated || fake.lastAssignment.ProjectID != testProjectID || !fake.lastAssignment.Permissions.Add {
+		t.Fatalf("unexpected assignment: %d %+v", response.Code, fake.lastAssignment)
 	}
-	if fake.lastInviteProjectID != testProjectID || fake.lastInviteEmail != "new@example.com" || fake.lastInviteRole != "project_admin" {
-		t.Fatalf("unexpected invite input: project=%s email=%s role=%s", fake.lastInviteProjectID, fake.lastInviteEmail, fake.lastInviteRole)
-	}
-	if fake.lastInviteActor.ID != admin.ID {
-		t.Fatalf("actor id = %s, want %s", fake.lastInviteActor.ID, admin.ID)
+	var member memberResponse
+	if err := json.NewDecoder(response.Body).Decode(&member); err != nil || member.Status != "invited" || member.UserID != nil {
+		t.Fatalf("unexpected pending member response: %+v, %v", member, err)
 	}
 
-	var response inviteProjectResponse
-	if err := json.NewDecoder(recorder.Body).Decode(&response); err != nil {
-		t.Fatalf("decode response: %v", err)
+	fake.assignmentErr = project.ErrAlreadyMember
+	response = doRequest(router, http.MethodPost, path, body, headers)
+	if response.Code != http.StatusConflict {
+		t.Fatalf("duplicate assignment returned %d", response.Code)
 	}
-	if response.Code != "super-admin-code" || response.Link != result.Link || response.ProjectID != testProjectID || response.Role != string(project.RoleProjectAdmin) {
-		t.Fatalf("unexpected invite response: %+v", response)
+
+	router = newProjectRouter(&fakeAuthService{user: testUser(t)}, fake, fakeReadiness{})
+	response = doRequest(router, http.MethodPost, path, body, headers)
+	if response.Code != http.StatusForbidden || fake.assignmentCalls != 2 {
+		t.Fatalf("non-super-admin assignment returned %d and call count %d", response.Code, fake.assignmentCalls)
 	}
-	if !response.Permissions.View || !response.Permissions.Update || !response.Permissions.Add || !response.Permissions.Delete {
-		t.Fatalf("project admin permissions = %+v, want all true", response.Permissions)
+	for _, retired := range []string{"/api/projects/" + testProjectID.String() + "/invitations", "/api/project-invitations/redeem"} {
+		if response := doRequest(router, http.MethodPost, retired, body, headers); response.Code != http.StatusNotFound {
+			t.Fatalf("retired route %s returned %d", retired, response.Code)
+		}
 	}
 }
 
-func TestInviteMemberAsProjectAdmin(t *testing.T) {
-	adminID := uuid.MustParse("77777777-7777-4777-8777-777777777777")
-	admin := user.User{ID: adminID, Email: "admin@example.com", Name: "Admin", Status: user.StatusActive, Role: user.RoleUser}
-	result := project.CreatedInvitation{
-		ID:            uuid.MustParse("88888888-8888-4888-8888-888888888888"),
-		ProjectID:     testProjectID,
-		Email:         "member@example.com",
-		Role:          project.RoleMember,
-		Permissions:   project.MemberPermissions(true, false, true),
-		Code:          "member-code",
-		Link:          "http://localhost:5173/join?code=member-code",
-		CodeExpiresAt: time.Now().Add(time.Hour),
-		CreatedAt:     time.Now(),
-	}
-	fake := &fakeProjectService{inviteResult: result}
-	router := newProjectRouter(&fakeAuthService{user: admin}, fake, fakeReadiness{})
-
-	recorder := doRequest(router, http.MethodPost, "/api/projects/"+testProjectID.String()+"/invitations",
-		`{"email":"member@example.com","role":"member","permissions":{"view":false,"update":true,"add":false,"delete":true}}`,
-		map[string]string{"Cookie": sessionCookieName + "=valid-token"})
-	if recorder.Code != http.StatusCreated {
-		t.Fatalf("status = %d, want 201 (body: %s)", recorder.Code, recorder.Body)
-	}
-	if fake.lastInviteRole != "member" {
-		t.Fatalf("role = %q, want member", fake.lastInviteRole)
-	}
-	if fake.lastInvitePermissions.Update != true || fake.lastInvitePermissions.Add != false || fake.lastInvitePermissions.Delete != true || fake.lastInvitePermissions.View != false {
-		t.Fatalf("permissions input = %+v, want update/delete true and view/add false", fake.lastInvitePermissions)
-	}
-
-	var response inviteProjectResponse
-	if err := json.NewDecoder(recorder.Body).Decode(&response); err != nil {
-		t.Fatalf("decode response: %v", err)
-	}
-	if response.Role != string(project.RoleMember) || !response.Permissions.View || !response.Permissions.Update || response.Permissions.Add || !response.Permissions.Delete {
-		t.Fatalf("unexpected member permissions response: %+v", response.Permissions)
-	}
-}
-
-func TestInviteForbidden(t *testing.T) {
+func TestAssignProjectMemberRejectsSuperAdminTarget(t *testing.T) {
+	path := "/api/projects/" + testProjectID.String() + "/members"
 	admin := testSuperAdmin(t, "admin@example.com", "Admin")
-	fake := &fakeProjectService{inviteErr: project.ErrForbidden}
+	headers := map[string]string{"Cookie": sessionCookieName + "=valid-token", "Content-Type": "application/json"}
+	const body = `{"email":"root@example.com","role":"project_admin","permissions":{}}`
+	fake := &fakeProjectService{assignmentErr: project.ErrSuperAdminCannotBeAssigned}
 	router := newProjectRouter(&fakeAuthService{user: admin}, fake, fakeReadiness{})
-
-	recorder := doRequest(router, http.MethodPost, "/api/projects/"+testProjectID.String()+"/invitations",
-		`{"email":"new@example.com","role":"project_admin"}`,
-		map[string]string{"Cookie": sessionCookieName + "=valid-token"})
-	if recorder.Code != http.StatusForbidden {
-		t.Fatalf("status = %d, want 403 (body: %s)", recorder.Code, recorder.Body)
-	}
-	if fake.inviteCall != 1 {
-		t.Fatalf("invite calls = %d, want 1", fake.inviteCall)
-	}
-}
-
-func TestInviteInvalidProjectID(t *testing.T) {
-	admin := testSuperAdmin(t, "admin@example.com", "Admin")
-	fake := &fakeProjectService{}
-	router := newProjectRouter(&fakeAuthService{user: admin}, fake, fakeReadiness{})
-
-	recorder := doRequest(router, http.MethodPost, "/api/projects/not-a-uuid/invitations",
-		`{"email":"new@example.com","role":"project_admin"}`,
-		map[string]string{"Cookie": sessionCookieName + "=valid-token"})
-	if recorder.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want 400 (body: %s)", recorder.Code, recorder.Body)
-	}
-	if fake.inviteCall != 0 {
-		t.Fatalf("invite called with invalid id: %d", fake.inviteCall)
-	}
-}
-
-func TestRedeemProjectInvitationSuccess(t *testing.T) {
-	userID := uuid.MustParse("99999999-9999-4999-8999-999999999999")
-	membershipID := uuid.MustParse("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
-	result := project.RedemptionResult{
-		User: user.User{
-			ID:     userID,
-			Email:  "new@example.com",
-			Name:   "New User",
-			Status: user.StatusActive,
-			Role:   user.RoleUser,
-		},
-		Membership: project.Membership{
-			ID:          membershipID,
-			ProjectID:   testProjectID,
-			UserID:      userID,
-			Role:        project.RoleMember,
-			Permissions: project.MemberPermissions(true, false, true),
-			CreatedAt:   time.Now().UTC().Truncate(time.Second),
-			UpdatedAt:   time.Now().UTC().Truncate(time.Second),
-		},
-	}
-	fake := &fakeProjectService{redeemResult: result}
-	auth := &fakeAuthService{loginResult: auth.LoginResult{Token: "redeem-token", ExpiresAt: time.Now().Add(time.Hour)}}
-	router := newProjectRouter(auth, fake, fakeReadiness{})
-
-	recorder := doRequest(router, http.MethodPost, "/api/project-invitations/redeem",
-		`{"code":"member-code","email":"new@example.com","name":"New User","password":"password123"}`, nil)
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200 (body: %s)", recorder.Code, recorder.Body)
-	}
-	if fake.lastRedeemCode != "member-code" || fake.lastRedeemEmail != "new@example.com" || fake.lastRedeemName != "New User" || fake.lastRedeemPassword != "password123" {
-		t.Fatalf("unexpected redeem input: %+v", fake)
-	}
-	if cookie := recorder.Header().Get("Set-Cookie"); !strings.Contains(cookie, "sealr_session=redeem-token") {
-		t.Fatalf("session cookie not set: %q", cookie)
-	}
-
-	var response redeemProjectInvitationResponse
-	if err := json.NewDecoder(recorder.Body).Decode(&response); err != nil {
-		t.Fatalf("decode response: %v", err)
-	}
-	if response.User.Name != "New User" || response.User.Email != "new@example.com" {
-		t.Fatalf("unexpected user response: %+v", response.User)
-	}
-	if response.Membership.ProjectID != testProjectID || response.Membership.Role != string(project.RoleMember) ||
-		!response.Membership.Permissions.View || !response.Membership.Permissions.Update || response.Membership.Permissions.Add || !response.Membership.Permissions.Delete {
-		t.Fatalf("unexpected membership response: %+v", response.Membership)
-	}
-}
-
-func TestRedeemProjectInvitationErrors(t *testing.T) {
-	tests := []struct {
-		name   string
-		err    error
-		status int
-	}{
-		{name: "invalid invitation", err: project.ErrInvalidInvitation, status: http.StatusBadRequest},
-		{name: "already member", err: project.ErrAlreadyMember, status: http.StatusConflict},
-		{name: "invalid credentials", err: project.ErrInvalidCredentials, status: http.StatusUnauthorized},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			fake := &fakeProjectService{redeemErr: tt.err}
-			auth := &fakeAuthService{loginResult: auth.LoginResult{Token: "token", ExpiresAt: time.Now().Add(time.Hour)}}
-			router := newProjectRouter(auth, fake, fakeReadiness{})
-
-			recorder := doRequest(router, http.MethodPost, "/api/project-invitations/redeem",
-				`{"code":"code","email":"user@example.com","name":"User","password":"password123"}`, nil)
-			if recorder.Code != tt.status {
-				t.Fatalf("status = %d, want %d (body: %s)", recorder.Code, tt.status, recorder.Body)
-			}
-			if strings.Contains(recorder.Header().Get("Set-Cookie"), "sealr_session=") {
-				t.Fatalf("session cookie set on error: %q", recorder.Header().Get("Set-Cookie"))
-			}
-		})
+	response := doRequest(router, http.MethodPost, path, body, headers)
+	if response.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403 (body: %s)", response.Code, response.Body)
 	}
 }
 
@@ -734,7 +599,7 @@ func TestListProjectMembers(t *testing.T) {
 	adminID := uuid.MustParse("77777777-7777-4777-8777-777777777777")
 	memberID := uuid.MustParse("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
 	admin := user.User{ID: adminID, Email: "admin@example.com", Name: "Admin", Status: user.StatusActive, Role: user.RoleUser}
-	fake := &fakeProjectService{members: []project.Membership{
+	fake := &fakeProjectService{membersPage: []project.Membership{
 		{
 			ID:          uuid.MustParse("cccccccc-cccc-4ccc-8ccc-cccccccccccc"),
 			ProjectID:   testProjectID,
@@ -757,7 +622,7 @@ func TestListProjectMembers(t *testing.T) {
 			CreatedAt:   time.Now().UTC().Truncate(time.Second),
 			UpdatedAt:   time.Now().UTC().Truncate(time.Second),
 		},
-	}}
+	}, membersPageTotal: 2}
 	router := newProjectRouter(&fakeAuthService{user: admin}, fake, fakeReadiness{})
 
 	recorder := doRequest(router, http.MethodGet, "/api/projects/"+testProjectID.String()+"/members", "",
@@ -765,28 +630,31 @@ func TestListProjectMembers(t *testing.T) {
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200 (body: %s)", recorder.Code, recorder.Body)
 	}
-	var response listMembersResponse
+	var response struct {
+		Items []memberResponse `json:"items"`
+		Total int              `json:"total"`
+	}
 	if err := json.NewDecoder(recorder.Body).Decode(&response); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
-	if response.ProjectID != testProjectID || len(response.Members) != 2 {
+	if response.Total != 2 || len(response.Items) != 2 {
 		t.Fatalf("unexpected members response: %+v", response)
 	}
-	if response.Members[0].Email != "admin@example.com" || response.Members[0].Role != string(project.RoleProjectAdmin) || !response.Members[0].Permissions.Delete {
-		t.Fatalf("unexpected admin member: %+v", response.Members[0])
+	if response.Items[0].Email != "admin@example.com" || response.Items[0].Role != string(project.RoleProjectAdmin) || !response.Items[0].Permissions.Delete {
+		t.Fatalf("unexpected admin member: %+v", response.Items[0])
 	}
-	if response.Members[1].Email != "member@example.com" || response.Members[1].Role != string(project.RoleMember) ||
-		!response.Members[1].Permissions.View || !response.Members[1].Permissions.Update || response.Members[1].Permissions.Add || response.Members[1].Permissions.Delete {
-		t.Fatalf("unexpected member permissions: %+v", response.Members[1])
+	if response.Items[1].Email != "member@example.com" || response.Items[1].Role != string(project.RoleMember) ||
+		!response.Items[1].Permissions.View || !response.Items[1].Permissions.Update || response.Items[1].Permissions.Add || response.Items[1].Permissions.Delete {
+		t.Fatalf("unexpected member permissions: %+v", response.Items[1])
 	}
-	if fake.lastMembershipProjectID != testProjectID || fake.lastMembershipUserID != adminID {
-		t.Fatalf("unexpected membership lookup: %s/%s", fake.lastMembershipProjectID, fake.lastMembershipUserID)
+	if fake.lastMembersPageProjectID != testProjectID || fake.lastMembersPageActor.ID != admin.ID {
+		t.Fatalf("unexpected membership lookup: %s/%s", fake.lastMembersPageProjectID, fake.lastMembersPageActor.ID)
 	}
 }
 
 func TestListProjectMembersForbidden(t *testing.T) {
 	actor := user.User{ID: uuid.MustParse("eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"), Email: "outsider@example.com", Name: "Outsider", Status: user.StatusActive, Role: user.RoleUser}
-	fake := &fakeProjectService{}
+	fake := &fakeProjectService{membersPageErr: project.ErrForbidden}
 	router := newProjectRouter(&fakeAuthService{user: actor}, fake, fakeReadiness{})
 
 	recorder := doRequest(router, http.MethodGet, "/api/projects/"+testProjectID.String()+"/members", "",
@@ -798,7 +666,7 @@ func TestListProjectMembersForbidden(t *testing.T) {
 
 func TestListProjectMembersNotFound(t *testing.T) {
 	admin := testSuperAdmin(t, "admin@example.com", "Admin")
-	fake := &fakeProjectService{membersErr: project.ErrProjectNotFound}
+	fake := &fakeProjectService{membersPageErr: project.ErrProjectNotFound}
 	router := newProjectRouter(&fakeAuthService{user: admin}, fake, fakeReadiness{})
 
 	recorder := doRequest(router, http.MethodGet, "/api/projects/"+testProjectID.String()+"/members", "",
@@ -810,22 +678,25 @@ func TestListProjectMembersNotFound(t *testing.T) {
 
 func TestListProjectsReturnsMemberCount(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
-	fake := &fakeProjectService{list: []project.Project{
+	fake := &fakeProjectService{listPage: []project.Project{
 		{ID: uuid.MustParse("12121212-1212-4212-8212-121212121212"), Name: "With Members", Slug: "with-members", Status: project.StatusActive, CreatedAt: now, UpdatedAt: now, MemberCount: 3},
-	}}
+	}, listPageTotal: 1}
 	router := newProjectRouter(&fakeAuthService{user: testUser(t)}, fake, fakeReadiness{})
 
 	recorder := doRequest(router, http.MethodGet, "/api/projects", "", map[string]string{"Cookie": sessionCookieName + "=valid-token"})
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200 (body: %s)", recorder.Code, recorder.Body)
 	}
-	var response []struct {
-		MemberCount int `json:"member_count"`
+	var response struct {
+		Items []struct {
+			MemberCount int `json:"member_count"`
+		} `json:"items"`
+		Total int `json:"total"`
 	}
 	if err := json.NewDecoder(recorder.Body).Decode(&response); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
-	if len(response) != 1 || response[0].MemberCount != 3 {
+	if response.Total != 1 || len(response.Items) != 1 || response.Items[0].MemberCount != 3 {
 		t.Fatalf("unexpected member count response: %+v", response)
 	}
 }

@@ -296,15 +296,18 @@ func TestProjectListFilteringAndSingleProject(t *testing.T) {
 	}
 
 	secondAdminEmail := fmt.Sprintf("filter-admin-%d@example.com", time.Now().UnixNano())
-	invite, err := application.Project.Invite(ctx, admin, alpha.ID, secondAdminEmail, string(project.RoleProjectAdmin), project.Permissions{}, time.Now().Add(time.Hour))
+	invited, err := application.Invite.Create(ctx, secondAdminEmail, time.Now().Add(time.Hour))
 	if err != nil {
-		t.Fatalf("invite project admin: %v", err)
+		t.Fatal(err)
 	}
-	redemption, err := application.Project.RedeemInvitation(ctx, invite.Code, secondAdminEmail, "Filter Admin Two", "password123")
+	if _, err := application.Project.AssignMember(ctx, admin, project.Assignment{ProjectID: alpha.ID, Email: secondAdminEmail, Role: project.RoleProjectAdmin}); err != nil {
+		t.Fatal(err)
+	}
+	registration, err := application.Signup.Register(ctx, secondAdminEmail, "Filter Admin Two", "password123", invited.Code)
 	if err != nil {
-		t.Fatalf("redeem project admin: %v", err)
+		t.Fatal(err)
 	}
-	secondAdmin := redemption.User
+	secondAdmin := registration.User
 
 	all, err := application.Project.ListForActor(ctx, admin)
 	if err != nil {
@@ -348,216 +351,6 @@ func containsProjectID(projects []project.Project, id uuid.UUID) bool {
 		}
 	}
 	return false
-}
-
-func TestProjectInvitationsAndMemberships(t *testing.T) {
-	ctx := integrationContext(t)
-	bundle := openTestBundle(t, ctx)
-	resetSuperUserState(t, ctx)
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	bootstrapCode := "integration-membership-super-" + strings.ReplaceAll(time.Now().Format("20060102150405.000000"), ".", "")
-	application, err := app.New(config.Config{
-		BcryptCost:    4,
-		SessionTTL:    time.Hour,
-		SuperUserCode: bootstrapCode,
-		FrontendURL:   "http://localhost:5173",
-		InvitationTTL: time.Hour,
-	}, bundle, logger)
-	if err != nil {
-		t.Fatalf("app.New: %v", err)
-	}
-	admin := bootstrapSuperAdmin(t, ctx, application, bootstrapCode, fmt.Sprintf("bootstrap-%d@example.com", time.Now().UnixNano()))
-
-	t.Cleanup(func() {
-		pool, err := pgxpool.New(ctx, os.Getenv("DATABASE_URL"))
-		if err != nil {
-			return
-		}
-		defer pool.Close()
-		_, _ = pool.Exec(ctx, `DELETE FROM project_invitations`)
-		_, _ = pool.Exec(ctx, `DELETE FROM project_members`)
-		_, _ = pool.Exec(ctx, `DELETE FROM projects`)
-	})
-
-	project1, err := application.Project.Create(ctx, project.CreateInput{Name: "Project One"})
-	if err != nil {
-		t.Fatalf("create project 1: %v", err)
-	}
-	project2, err := application.Project.Create(ctx, project.CreateInput{Name: "Project Two"})
-	if err != nil {
-		t.Fatalf("create project 2: %v", err)
-	}
-
-	adminInvite, err := application.Project.Invite(ctx, admin, project1.ID, "admin@example.com", string(project.RoleProjectAdmin), project.Permissions{}, time.Now().Add(time.Hour))
-	if err != nil {
-		t.Fatalf("invite project admin: %v", err)
-	}
-	if !strings.Contains(adminInvite.Link, "/join?code=") || adminInvite.Link == "" {
-		t.Fatalf("unexpected invitation link: %q", adminInvite.Link)
-	}
-	renewedAdminInvite, err := application.Project.Invite(ctx, admin, project1.ID, "admin@example.com", string(project.RoleProjectAdmin), project.Permissions{}, time.Now().Add(2*time.Hour))
-	if err != nil {
-		t.Fatalf("renew project admin invitation: %v", err)
-	}
-	if renewedAdminInvite.ID != adminInvite.ID || renewedAdminInvite.Code == adminInvite.Code {
-		t.Fatal("invitation renewal did not replace the code on the existing invitation")
-	}
-	if _, err := application.Project.RedeemInvitation(ctx, adminInvite.Code, "admin@example.com", "Old Admin", "password123"); !errors.Is(err, project.ErrInvalidInvitation) {
-		t.Fatalf("old invitation code still works: %v", err)
-	}
-	checkPending := func(invite project.CreatedInvitation, joinedCount int) {
-		t.Helper()
-		roster, err := application.Project.ListMembers(ctx, project1.ID)
-		if err != nil || len(roster) != joinedCount+1 {
-			t.Fatalf("expected one pending invitation and %d joined members, got %d entries: %v", joinedCount, len(roster), err)
-		}
-		for _, entry := range roster {
-			if entry.ID == invite.ID && entry.UserEmail == invite.Email &&
-				entry.Role == invite.Role && entry.Permissions == invite.Permissions &&
-				entry.UserID == uuid.Nil && entry.InvitationExpiresAt != nil &&
-				entry.InvitationExpiresAt.Equal(invite.CodeExpiresAt) {
-				return
-			}
-		}
-		t.Fatal("pending invitation missing from roster")
-	}
-	checkPending(renewedAdminInvite, 0)
-
-	adminInvite = renewedAdminInvite
-	adminResult, err := application.Project.RedeemInvitation(ctx, adminInvite.Code, "admin@example.com", "Project Admin", "password123")
-	if err != nil {
-		t.Fatalf("redeem project admin: %v", err)
-	}
-	if adminResult.Membership.Role != project.RoleProjectAdmin || !adminResult.Membership.Permissions.View ||
-		!adminResult.Membership.Permissions.Update || !adminResult.Membership.Permissions.Add || !adminResult.Membership.Permissions.Delete {
-		t.Fatalf("project admin membership = %+v, want all permissions", adminResult.Membership)
-	}
-
-	memberInvite, err := application.Project.Invite(ctx, adminResult.User, project1.ID, "member@example.com", string(project.RoleMember),
-		project.MemberPermissions(true, false, true), time.Now().Add(time.Hour))
-	if err != nil {
-		t.Fatalf("invite member: %v", err)
-	}
-	checkPending(memberInvite, 1)
-	memberResult, err := application.Project.RedeemInvitation(ctx, memberInvite.Code, "member@example.com", "Member", "password123")
-	if err != nil {
-		t.Fatalf("redeem member: %v", err)
-	}
-	if memberResult.Membership.Role != project.RoleMember || !memberResult.Membership.Permissions.View ||
-		!memberResult.Membership.Permissions.Update || memberResult.Membership.Permissions.Add ||
-		!memberResult.Membership.Permissions.Delete {
-		t.Fatalf("member permissions = %+v, want view/update/delete", memberResult.Membership.Permissions)
-	}
-
-	if _, err := application.Project.Invite(ctx, adminResult.User, project1.ID, "x@example.com", string(project.RoleProjectAdmin), project.Permissions{}, time.Now().Add(time.Hour)); !errors.Is(err, project.ErrForbidden) {
-		t.Fatalf("project admin inviting project admin error = %v, want ErrForbidden", err)
-	}
-	if _, err := application.Project.Invite(ctx, admin, project1.ID, "y@example.com", string(project.RoleMember), project.Permissions{}, time.Now().Add(time.Hour)); !errors.Is(err, project.ErrForbidden) {
-		t.Fatalf("super admin inviting member error = %v, want ErrForbidden", err)
-	}
-	if _, err := application.Project.Invite(ctx, memberResult.User, project1.ID, "z@example.com", string(project.RoleMember), project.Permissions{}, time.Now().Add(time.Hour)); !errors.Is(err, project.ErrForbidden) {
-		t.Fatalf("member inviting error = %v, want ErrForbidden", err)
-	}
-
-	admin2Invite, err := application.Project.Invite(ctx, admin, project1.ID, "admin2@example.com", string(project.RoleProjectAdmin), project.Permissions{}, time.Now().Add(time.Hour))
-	if err != nil {
-		t.Fatalf("invite second project admin: %v", err)
-	}
-	if _, err := application.Project.RedeemInvitation(ctx, admin2Invite.Code, "admin2@example.com", "Admin Two", "password123"); err != nil {
-		t.Fatalf("redeem second project admin: %v", err)
-	}
-
-	// The same user can be a project admin for multiple projects.
-	adminProject2Invite, err := application.Project.Invite(ctx, admin, project2.ID, "admin@example.com", string(project.RoleProjectAdmin), project.Permissions{}, time.Now().Add(time.Hour))
-	if err != nil {
-		t.Fatalf("invite admin to project 2: %v", err)
-	}
-	adminProject2, err := application.Project.RedeemInvitation(ctx, adminProject2Invite.Code, "admin@example.com", "Project Admin", "password123")
-	if err != nil {
-		t.Fatalf("redeem admin in project 2: %v", err)
-	}
-	if adminProject2.User.ID != adminResult.User.ID || adminProject2.Membership.ProjectID != project2.ID || adminProject2.Membership.Role != project.RoleProjectAdmin {
-		t.Fatalf("unexpected multi-project admin membership: user=%s membership=%+v", adminProject2.User.ID, adminProject2.Membership)
-	}
-
-	// An existing user can be invited to a different project without a new account.
-	existingMemberInvite, err := application.Project.Invite(ctx, adminResult.User, project2.ID, "member@example.com", string(project.RoleMember),
-		project.MemberPermissions(true, false, false), time.Now().Add(time.Hour))
-	if err != nil {
-		t.Fatalf("invite existing user to project 2: %v", err)
-	}
-	existingMember, err := application.Project.RedeemInvitation(ctx, existingMemberInvite.Code, "member@example.com", "", "password123")
-	if err != nil {
-		t.Fatalf("redeem existing user: %v", err)
-	}
-	if existingMember.User.ID != memberResult.User.ID || existingMember.Membership.ProjectID != project2.ID ||
-		!existingMember.Membership.Permissions.View || !existingMember.Membership.Permissions.Update ||
-		existingMember.Membership.Permissions.Add || existingMember.Membership.Permissions.Delete {
-		t.Fatalf("unexpected existing-user membership: %+v", existingMember.Membership)
-	}
-
-	// The register/join path also redeems project invitations and creates the membership.
-	signupInvite, err := application.Project.Invite(ctx, adminResult.User, project1.ID, "signup@example.com", string(project.RoleMember),
-		project.MemberPermissions(false, false, true), time.Now().Add(time.Hour))
-	if err != nil {
-		t.Fatalf("invite signup user: %v", err)
-	}
-	if _, err := application.Signup.Register(ctx, "signup@example.com", "Signup User", "password123", signupInvite.Code); err != nil {
-		t.Fatalf("register with project invitation: %v", err)
-	}
-
-	members1, err := application.Project.ListMembers(ctx, project1.ID)
-	if err != nil {
-		t.Fatalf("list members project 1: %v", err)
-	}
-	for _, entry := range members1 {
-		if entry.InvitationExpiresAt != nil {
-			t.Fatal("a redeemed invitation remains in the roster")
-		}
-	}
-	findMember := func(email string) project.Membership {
-		for _, membership := range members1 {
-			if membership.UserEmail == email {
-				return membership
-			}
-		}
-		t.Fatalf("member %q not found in %+v", email, members1)
-		return project.Membership{}
-	}
-	if membership := findMember("signup@example.com"); membership.Role != project.RoleMember ||
-		!membership.Permissions.View || membership.Permissions.Update || membership.Permissions.Add || !membership.Permissions.Delete {
-		t.Fatalf("signup membership = %+v, want member with delete only", membership)
-	}
-	if membership := findMember("admin@example.com"); membership.Role != project.RoleProjectAdmin || !membership.Permissions.Delete {
-		t.Fatalf("admin membership = %+v, want project admin with all permissions", membership)
-	}
-	if membership := findMember("admin2@example.com"); membership.Role != project.RoleProjectAdmin {
-		t.Fatalf("admin2 membership = %+v, want project admin", membership)
-	}
-	if membership := findMember("member@example.com"); membership.Role != project.RoleMember ||
-		!membership.Permissions.View || !membership.Permissions.Update || membership.Permissions.Add || !membership.Permissions.Delete {
-		t.Fatalf("member membership = %+v, want view/update/delete", membership)
-	}
-
-	projects, err := application.Project.List(ctx)
-	if err != nil {
-		t.Fatalf("list projects: %v", err)
-	}
-	findProject := func(slug string) project.Project {
-		for _, item := range projects {
-			if item.Slug == slug {
-				return item
-			}
-		}
-		t.Fatalf("project %q not found in %+v", slug, projects)
-		return project.Project{}
-	}
-	if got := findProject("project-one").MemberCount; got != 4 {
-		t.Fatalf("project-one member count = %d, want 4", got)
-	}
-	if got := findProject("project-two").MemberCount; got != 2 {
-		t.Fatalf("project-two member count = %d, want 2", got)
-	}
 }
 
 func stringPtr(value string) *string {
@@ -665,11 +458,6 @@ func TestProjectMembershipSchemaReport(t *testing.T) {
 			"can_view", "can_update", "can_add", "can_delete",
 			"created_at", "updated_at",
 		},
-		"project_invitations": {
-			"id", "project_id", "email", "role",
-			"can_view", "can_update", "can_add", "can_delete",
-			"code", "code_expires_at", "used_at", "created_at", "updated_at",
-		},
 	}
 	columns := make(map[string]map[string]string)
 	for _, column := range report.Columns {
@@ -687,7 +475,6 @@ func TestProjectMembershipSchemaReport(t *testing.T) {
 	}
 
 	uniqueMemberships := false
-	pendingInvitations := false
 	for _, index := range report.Indexes {
 		if index.Table == "project_members" &&
 			strings.Contains(index.Definition, "UNIQUE") &&
@@ -695,19 +482,21 @@ func TestProjectMembershipSchemaReport(t *testing.T) {
 			strings.Contains(index.Definition, "user_id") {
 			uniqueMemberships = true
 		}
-		if index.Table == "project_invitations" &&
-			strings.Contains(index.Definition, "UNIQUE") &&
-			strings.Contains(index.Definition, "project_id") &&
-			strings.Contains(index.Definition, "email") &&
-			strings.Contains(index.Definition, "used_at") {
-			pendingInvitations = true
-		}
 	}
 	if !uniqueMemberships {
 		t.Fatalf("project_members unique (project_id,user_id) not found: %+v", report.Indexes)
 	}
-	if !pendingInvitations {
-		t.Fatalf("project_invitations pending unique index not found: %+v", report.Indexes)
+	if _, exists := columns["project_invitations"]; exists {
+		t.Fatal("retired project invitations must be absent from the active schema report")
+	}
+	pool, err := pgxpool.New(ctx, os.Getenv("DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	var retired bool
+	if err := pool.QueryRow(ctx, `SELECT to_regclass('public.project_invitations') IS NULL AND to_regclass('public.legacy_project_invitations') IS NOT NULL`).Scan(&retired); err != nil || !retired {
+		t.Fatalf("legacy project invitation table was not archived: %v", err)
 	}
 }
 

@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 
-	"sealr/internal/modules/project"
 	"sealr/internal/modules/user"
 )
 
@@ -25,32 +24,17 @@ type InviteResolver interface {
 	Redeem(ctx context.Context, code, email, name, password string) (user.User, error)
 }
 
-// ProjectInvitationResolver redeems a project-scoped invitation, creating or
-// matching the account and adding the project membership. It is optional so the
-// signup use case remains usable without project invitations wired.
-type ProjectInvitationResolver interface {
-	RedeemInvitation(ctx context.Context, code, email, name, password string) (project.RedemptionResult, error)
-}
-
-// Service coordinates the gate and the two redemption paths. It keeps HTTP
-// and persistence concerns out of the transport handler.
+// Service coordinates bootstrap and invitation redemption.
 type Service struct {
 	superUser SuperUserResolver
 	invite    InviteResolver
-	project   ProjectInvitationResolver
 }
 
-// NewService wires the use case. The super-user and invite services satisfy
-// their resolvers. The project invitation resolver is optional.
-func NewService(superUser SuperUserResolver, invite InviteResolver, projectInvitations ProjectInvitationResolver) (*Service, error) {
+func NewService(superUser SuperUserResolver, invite InviteResolver) (*Service, error) {
 	if superUser == nil || invite == nil {
 		return nil, errors.New("signup requires super-user and invite dependencies")
 	}
-	return &Service{
-		superUser: superUser,
-		invite:    invite,
-		project:   projectInvitations,
-	}, nil
+	return &Service{superUser: superUser, invite: invite}, nil
 }
 
 // Register redeems the supplied invitation code. Before a super admin exists,
@@ -64,29 +48,13 @@ func (s *Service) Register(ctx context.Context, email, name, password, code stri
 	}
 
 	var account user.User
-	if !hasSuperAdmin {
-		account, err = s.superUser.Signup(ctx, code, email, name, password)
-		if err != nil {
-			return Result{}, err
-		}
-	} else if s.project != nil {
-		result, projectErr := s.project.RedeemInvitation(ctx, code, email, name, password)
-		if projectErr == nil {
-			account = result.User
-		} else if !errors.Is(projectErr, project.ErrInvalidInvitation) {
-			return Result{}, projectErr
-		} else {
-			account, err = s.invite.Redeem(ctx, code, email, name, password)
-			if err != nil {
-				return Result{}, err
-			}
-		}
-	} else {
+	if hasSuperAdmin {
 		account, err = s.invite.Redeem(ctx, code, email, name, password)
-		if err != nil {
-			return Result{}, err
-		}
+	} else {
+		account, err = s.superUser.Signup(ctx, code, email, name, password)
 	}
-
+	if err != nil {
+		return Result{}, err
+	}
 	return Result{User: account}, nil
 }

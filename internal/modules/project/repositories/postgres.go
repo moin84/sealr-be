@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -108,9 +109,10 @@ func (r *Repository) Get(ctx context.Context, id uuid.UUID) (project.Project, er
 		       COALESCE(m.member_count, 0)
 		FROM projects p
 		LEFT JOIN (
-			SELECT project_id, COUNT(*) AS member_count
-			FROM project_members
-			GROUP BY project_id
+			SELECT pm.project_id, COUNT(*) AS member_count
+			FROM project_members pm
+			JOIN users u ON u.id = pm.user_id AND u.status = 'active' AND u.role = 'user'
+			GROUP BY pm.project_id
 		) m ON m.project_id = p.id
 		WHERE p.id = $1`
 
@@ -134,10 +136,12 @@ func (r *Repository) ListByMember(ctx context.Context, userID uuid.UUID) ([]proj
 		       COALESCE(m.member_count, 0)
 		FROM projects p
 		JOIN project_members pm ON pm.project_id = p.id
+		JOIN users member ON member.id = pm.user_id AND member.status = 'active'
 		LEFT JOIN (
-			SELECT project_id, COUNT(*) AS member_count
-			FROM project_members
-			GROUP BY project_id
+			SELECT pm.project_id, COUNT(*) AS member_count
+			FROM project_members pm
+			JOIN users u ON u.id = pm.user_id AND u.status = 'active' AND u.role = 'user'
+			GROUP BY pm.project_id
 		) m ON m.project_id = p.id
 		WHERE pm.user_id = $1
 		ORDER BY p.created_at DESC, p.id DESC`
@@ -163,6 +167,92 @@ func (r *Repository) ListByMember(ctx context.Context, userID uuid.UUID) ([]proj
 	return projects, nil
 }
 
+// ListPage returns one page of projects visible to the actor, filtered by the
+// input and ordered by the requested sort, with a total count.
+func (r *Repository) ListPage(ctx context.Context, actorID uuid.UUID, input project.ListInput, allProjects bool) ([]project.Project, int, error) {
+	limit := input.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	offset := input.Offset
+	if offset < 0 {
+		offset = 0
+	}
+
+	args := make([]any, 0, 8)
+	where := make([]string, 0, 4)
+	joins := ""
+	if !allProjects {
+		args = append(args, actorID)
+		joins = " JOIN project_members pm ON pm.project_id = p.id JOIN users mu ON mu.id = pm.user_id AND mu.status = 'active'"
+		where = append(where, "pm.user_id = $1")
+	}
+	if input.Query != "" {
+		pattern := "%" + input.Query + "%"
+		args = append(args, pattern, pattern)
+		where = append(where, "(p.name ILIKE $"+strconv.Itoa(len(args)-1)+" OR p.slug ILIKE $"+strconv.Itoa(len(args))+")")
+	}
+	if input.Status != "" {
+		args = append(args, input.Status)
+		where = append(where, "p.status = $"+strconv.Itoa(len(args)))
+	}
+	whereSQL := ""
+	if len(where) > 0 {
+		whereSQL = "WHERE " + strings.Join(where, " AND ")
+	}
+
+	var total int
+	countQuery := "SELECT COUNT(*) FROM projects p" + joins + " " + whereSQL
+	if err := r.pool.QueryRow(ctx, countQuery, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+
+	order := "p.created_at DESC, p.id DESC"
+	switch input.Sort {
+	case "created-asc":
+		order = "p.created_at ASC, p.id ASC"
+	case "name-asc":
+		order = "lower(p.name) ASC, p.id ASC"
+	case "name-desc":
+		order = "lower(p.name) DESC, p.id DESC"
+	}
+
+	pageArgs := append(append([]any{}, args...), limit, offset)
+	limitIndex := len(args) + 1
+	offsetIndex := len(args) + 2
+	query := `
+		SELECT p.id, p.name, p.description, p.slug, p.status, p.created_at, p.updated_at,
+		       COALESCE(m.member_count, 0)
+		FROM projects p
+		LEFT JOIN (
+			SELECT pm.project_id, COUNT(*) AS member_count
+			FROM project_members pm
+			JOIN users u ON u.id = pm.user_id AND u.status = 'active' AND u.role = 'user'
+			GROUP BY pm.project_id
+		) m ON m.project_id = p.id` + joins + " " + whereSQL + " ORDER BY " + order +
+		" LIMIT $" + strconv.Itoa(limitIndex) + " OFFSET $" + strconv.Itoa(offsetIndex)
+
+	rows, err := r.pool.Query(ctx, query, pageArgs...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+
+	items := make([]project.Project, 0, limit)
+	for rows.Next() {
+		var item project.Project
+		if err := rows.Scan(&item.ID, &item.Name, &item.Description, &item.Slug, &item.Status,
+			&item.CreatedAt, &item.UpdatedAt, &item.MemberCount); err != nil {
+			return nil, 0, err
+		}
+		items = append(items, item)
+	}
+	return items, total, rows.Err()
+}
+
 // List returns all projects ordered newest first with their member counts.
 func (r *Repository) List(ctx context.Context) ([]project.Project, error) {
 	const query = `
@@ -170,9 +260,10 @@ func (r *Repository) List(ctx context.Context) ([]project.Project, error) {
 		       COALESCE(m.member_count, 0)
 		FROM projects p
 		LEFT JOIN (
-			SELECT project_id, COUNT(*) AS member_count
-			FROM project_members
-			GROUP BY project_id
+			SELECT pm.project_id, COUNT(*) AS member_count
+			FROM project_members pm
+			JOIN users u ON u.id = pm.user_id AND u.status = 'active' AND u.role = 'user'
+			GROUP BY pm.project_id
 		) m ON m.project_id = p.id
 		ORDER BY p.created_at DESC, p.id DESC`
 

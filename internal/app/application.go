@@ -10,8 +10,10 @@ import (
 	"sealr/internal/modules/auth"
 	"sealr/internal/modules/invite"
 	"sealr/internal/modules/project"
+	"sealr/internal/modules/secret"
 	"sealr/internal/modules/signup"
 	"sealr/internal/modules/superuser"
+	"sealr/internal/modules/user"
 	"sealr/internal/storage"
 )
 
@@ -21,9 +23,12 @@ import (
 // independently.
 type Application struct {
 	Auth      *auth.AuthService
+	Workspace *user.WorkspaceService
+	Passwords *auth.PasswordService
 	SuperUser *superuser.Service
 	Invite    *invite.Service
 	Project   *project.Service
+	Secrets   *secret.Service
 	Signup    *signup.Service
 	bundle    *storage.Bundle
 }
@@ -31,8 +36,8 @@ type Application struct {
 // New builds the auth and super-user services. Wire new capabilities here and
 // keep business packages free of transport/composition concerns.
 func New(cfg config.Config, bundle *storage.Bundle, logger *slog.Logger) (*Application, error) {
-	if bundle == nil || bundle.Users == nil || bundle.Projects == nil || bundle.Members == nil || bundle.Invitations == nil || bundle.Sessions == nil || bundle.SuperUser == nil || bundle.Ping == nil {
-		return nil, errors.New("storage bundle with users, projects, memberships, invitations, sessions, super-user, and ping is required")
+	if bundle == nil || bundle.Users == nil || bundle.Workspace == nil || bundle.Projects == nil || bundle.Members == nil || bundle.Sessions == nil || bundle.Passwords == nil || bundle.SuperUser == nil || bundle.Ping == nil {
+		return nil, errors.New("storage bundle with users, workspace roster, projects, memberships, sessions, passwords, super-user, and ping is required")
 	}
 	if logger == nil {
 		logger = slog.Default()
@@ -54,24 +59,27 @@ func New(cfg config.Config, bundle *storage.Bundle, logger *slog.Logger) (*Appli
 	projectService, err := project.NewService(project.Dependencies{
 		Projects:    bundle.Projects,
 		Memberships: bundle.Members,
-		Invitations: bundle.Invitations,
-		Users:       bundle.Users,
-		Hasher:      hasher,
-		FrontendURL: cfg.FrontendURL,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("build project service: %w", err)
 	}
-	signupService, err := signup.NewService(superUserService, inviteService, projectService)
+	secretService, err := secret.NewService(bundle.Secrets, cfg.SecretEncryptionKey)
+	if err != nil {
+		return nil, fmt.Errorf("build secret service: %w", err)
+	}
+	signupService, err := signup.NewService(superUserService, inviteService)
 	if err != nil {
 		return nil, fmt.Errorf("build signup service: %w", err)
 	}
 
 	return &Application{
 		Auth:      authService,
+		Workspace: user.NewWorkspaceService(bundle.Workspace),
+		Passwords: auth.NewPasswordService(bundle.Users, bundle.Passwords, hasher),
 		SuperUser: superUserService,
 		Invite:    inviteService,
 		Project:   projectService,
+		Secrets:   secretService,
 		Signup:    signupService,
 		bundle:    bundle,
 	}, nil

@@ -105,6 +105,10 @@ func (f *fakeRepository) ListByMember(_ context.Context, userID uuid.UUID) ([]Pr
 	return f.listByMember, nil
 }
 
+func (f *fakeRepository) ListPage(context.Context, uuid.UUID, ListInput, bool) ([]Project, int, error) {
+	return []Project{}, 0, nil
+}
+
 func TestSlugify(t *testing.T) {
 	tests := map[string]string{
 		"Project One":           "project-one",

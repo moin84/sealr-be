@@ -25,6 +25,7 @@ services:
         required: false
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-sealr}:${POSTGRES_PASSWORD:-sealr}@db:5432/${POSTGRES_DB:-sealr}?sslmode=${POSTGRES_SSLMODE:-disable}}
+      SECRET_ENCRYPTION_KEY: ${SECRET_ENCRYPTION_KEY:-}
       SERVER_ADDR: ":8080"
     ports:
       - "${API_PORT:-8080}:8080"

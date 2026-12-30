@@ -1,10 +1,8 @@
 package httpapi
 
 import (
-	"context"
 	"log/slog"
 	"net/http"
-	"runtime/debug"
 	"time"
 
 	"sealr/internal/config"
@@ -45,7 +43,7 @@ func (g *routerGroup) handle(method, path string, handler http.Handler) {
 
 // registerRoutes keeps all route registration in one file, grouped by
 // capability. Handler implementations remain in their feature files.
-func registerRoutes(r *router, authService AuthService, signup SignupService, invite InviteService, project ProjectService, readiness Readiness, cfg config.Config) {
+func registerRoutes(r *router, authService AuthService, passwords PasswordService, signup SignupService, invite InviteService, workspace WorkspaceService, project ProjectService, secrets SecretService, readiness Readiness, cfg config.Config) {
 	// System/health.
 	r.handle("GET", "/healthz", &healthHandler{})
 	r.handle("GET", "/readyz", &readyHandler{readiness: readiness})
@@ -59,26 +57,34 @@ func registerRoutes(r *router, authService AuthService, signup SignupService, in
 		signup: signup,
 	})
 
-	// Project invitation redemption is unauthenticated: the invitee may be
-	// creating an account for the first time. On success it starts a session.
-	r.handle("POST", "/api/project-invitations/redeem", &redeemProjectInvitationHandler{
-		project: project,
-		auth:    authService,
-		cfg:     cfg,
-	})
+	if invite != nil {
+		r.handle("POST", "/api/invitations/lookup", &invitationLookupHandler{invite: invite})
+	}
 
 	// Invitation/project creation and updates require an active super-admin
 	// session. The project list is readable by any active authenticated user.
 	apiGroup := r.group("/api", sessionMiddleware(authService))
+	if passwords != nil {
+		handler := passwordHandlers{service: passwords, cookieSecure: cfg.CookieSecure}
+		r.handle("POST", "/api/password/reset", http.HandlerFunc(handler.reset))
+		apiGroup.handle("POST", "/me/password", http.HandlerFunc(handler.change))
+	}
 	apiGroup.handle("POST", "/invitations", &invitationHandler{invite: invite, cfg: cfg})
+	if workspace != nil {
+		apiGroup.handle("GET", "/members", &workspaceMembersHandler{service: workspace})
+	}
 	apiGroup.handle("GET", "/projects", &listProjectsHandler{project: project})
 	apiGroup.handle("GET", "/projects/{id}", &getProjectHandler{project: project})
 	apiGroup.handle("GET", "/me/permissions", &permissionsHandler{})
 	apiGroup.handle("POST", "/projects", &createProjectHandler{project: project})
 	apiGroup.handle("PATCH", "/projects/{id}", &updateProjectHandler{project: project})
 	apiGroup.handle("PUT", "/projects/{id}", &updateProjectHandler{project: project})
-	apiGroup.handle("POST", "/projects/{projectID}/invitations", &inviteProjectHandler{project: project, ttl: cfg.InvitationTTL})
+	apiGroup.handle("POST", "/projects/{projectID}/members", &assignProjectMemberHandler{project: project})
 	apiGroup.handle("GET", "/projects/{projectID}/members", &listProjectMembersHandler{project: project})
+
+	if secrets != nil {
+		registerSecretRoutes(apiGroup, secrets)
+	}
 
 	// User group: authenticated routes. The group applies the session middleware.
 	// Groups are prefix-based; other groups (for example /another) follow the
@@ -93,32 +99,29 @@ func registerRoutes(r *router, authService AuthService, signup SignupService, in
 // NewRouter assembles the HTTP API. Route registration lives in
 // registerRoutes; this function owns the response writer, request IDs, security
 // headers, CORS/origin checks, request logging, and panic recovery.
-func NewRouter(authService AuthService, signup SignupService, invite InviteService, project ProjectService, readiness Readiness, cfg config.Config, logger *slog.Logger) http.Handler {
+func NewRouter(authService AuthService, passwords PasswordService, signup SignupService, invite InviteService, workspace WorkspaceService, project ProjectService, secrets SecretService, readiness Readiness, cfg config.Config, logger *slog.Logger) http.Handler {
 	r := newRouter()
-	registerRoutes(r, authService, signup, invite, project, readiness, cfg)
+	registerRoutes(r, authService, passwords, signup, invite, workspace, project, secrets, readiness, cfg)
 
 	corsed := corsMiddleware(cfg.AllowedOrigins, r.mux)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writer := &responseWriter{ResponseWriter: w}
 
-		requestID := r.Header.Get("X-Request-ID")
-		if requestID == "" {
-			requestID = newRequestID()
+		requestID := newRequestID()
+		responseID := r.Header.Get("X-Request-ID")
+		if responseID == "" {
+			responseID = requestID
 		}
-		ctx := context.WithValue(r.Context(), requestIDKey, requestID)
-		writer.Header().Set("X-Request-ID", requestID)
+		writer.Header().Set("X-Request-ID", responseID)
 		securityHeaders(writer.Header())
 
 		start := time.Now()
 		defer func() {
-			if recovered := recover(); recovered != nil {
+			if recover() != nil {
 				logger.Error("http_request_panic",
 					"request_id", requestID,
-					"method", r.Method,
-					"path", r.URL.Path,
-					"panic", recovered,
-					"stack", string(debug.Stack()),
+					"route", r.Pattern,
 				)
 				if !writer.written {
 					writeError(writer, http.StatusInternalServerError, "internal_error", "An unexpected error occurred.")
@@ -126,16 +129,12 @@ func NewRouter(authService AuthService, signup SignupService, invite InviteServi
 			}
 		}()
 
-		corsed.ServeHTTP(writer, r.WithContext(ctx))
+		corsed.ServeHTTP(writer, r)
 
 		status := writer.status
 		if status == 0 {
 			status = http.StatusOK
 		}
-		logRequest(logger, requestID, r.Method, r.URL.Path, status, time.Since(start).Milliseconds())
+		logRequest(logger, requestID, r.Pattern, status, time.Since(start).Milliseconds())
 	})
 }
-
-type requestIDKeyType struct{}
-
-var requestIDKey requestIDKeyType

@@ -36,12 +36,21 @@ const (
 )
 
 // Repository is the persistence port implemented by the PostgreSQL adapter.
+type ListInput struct {
+	Limit, Offset int
+	Query         string
+	Status        string
+	Role          string
+	Sort          string
+}
+
 type Repository interface {
 	Create(ctx context.Context, project Project) (Project, error)
 	Update(ctx context.Context, id uuid.UUID, update UpdateInput) (Project, error)
 	Get(ctx context.Context, id uuid.UUID) (Project, error)
 	List(ctx context.Context) ([]Project, error)
 	ListByMember(ctx context.Context, userID uuid.UUID) ([]Project, error)
+	ListPage(ctx context.Context, actorID uuid.UUID, input ListInput, allProjects bool) ([]Project, int, error)
 }
 
 type CreateInput struct {

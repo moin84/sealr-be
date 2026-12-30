@@ -95,11 +95,11 @@ func (f *fakeSignupService) Register(_ context.Context, email, name, password, c
 }
 
 func newTestRouter(authService *fakeAuthService, readiness Readiness) http.Handler {
-	return NewRouter(authService, &fakeSignupService{}, nil, &fakeProjectService{}, readiness, testConfig(), discardLogger())
+	return NewRouter(authService, nil, &fakeSignupService{}, nil, nil, &fakeProjectService{}, nil, readiness, testConfig(), discardLogger())
 }
 
 func newRegisterRouter(authService *fakeAuthService, signup SignupService, readiness Readiness) http.Handler {
-	return NewRouter(authService, signup, nil, &fakeProjectService{}, readiness, testConfig(), discardLogger())
+	return NewRouter(authService, nil, signup, nil, nil, &fakeProjectService{}, nil, readiness, testConfig(), discardLogger())
 }
 
 type fakeInviteService struct {
@@ -118,12 +118,16 @@ func (f *fakeInviteService) Create(_ context.Context, email string, expiresAt ti
 	return f.created, nil
 }
 
+func (f *fakeInviteService) LookupEmail(_ context.Context, _ string) (string, error) {
+	return f.created.Email, f.err
+}
+
 func newInvitationRouter(authService *fakeAuthService, inviteService InviteService, readiness Readiness) http.Handler {
-	return NewRouter(authService, &fakeSignupService{}, inviteService, &fakeProjectService{}, readiness, testConfig(), discardLogger())
+	return NewRouter(authService, nil, &fakeSignupService{}, inviteService, nil, &fakeProjectService{}, nil, readiness, testConfig(), discardLogger())
 }
 
 func newProjectRouter(authService *fakeAuthService, projectService ProjectService, readiness Readiness) http.Handler {
-	return NewRouter(authService, &fakeSignupService{}, nil, projectService, readiness, testConfig(), discardLogger())
+	return NewRouter(authService, nil, &fakeSignupService{}, nil, nil, projectService, nil, readiness, testConfig(), discardLogger())
 }
 
 func testSuperAdmin(t *testing.T, email, name string) user.User {
@@ -369,7 +373,7 @@ func TestMePermissions(t *testing.T) {
 		if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
 			t.Fatalf("decode: %v", err)
 		}
-		if body.CanCreateProjects || body.CanUpdateProjects || body.CanInviteProjectAdmins {
+		if body.CanCreateProjects || body.CanUpdateProjects || body.CanManageMembers {
 			t.Fatalf("regular user permissions = %+v, want all false", body)
 		}
 	})
@@ -384,7 +388,7 @@ func TestMePermissions(t *testing.T) {
 		if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
 			t.Fatalf("decode: %v", err)
 		}
-		if !body.CanCreateProjects || !body.CanUpdateProjects || !body.CanInviteProjectAdmins {
+		if !body.CanCreateProjects || !body.CanUpdateProjects || !body.CanManageMembers {
 			t.Fatalf("super admin permissions = %+v, want all true", body)
 		}
 	})
@@ -634,5 +638,37 @@ func TestUserGroupMe(t *testing.T) {
 	response := decodeSessionResponse(t, recorder)
 	if response.User.Email != "demo@example.com" {
 		t.Fatalf("email = %q, want demo@example.com", response.User.Email)
+	}
+}
+
+func TestInvitationLookup(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		body   string
+		err    error
+		status int
+	}{
+		{name: "valid", body: `{"code":"invite-code"}`, status: http.StatusOK},
+		{name: "missing", body: `{}`, status: http.StatusBadRequest},
+		{name: "invalid", body: `{"code":"unknown"}`, err: invite.ErrInvalidCode, status: http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			invites := &fakeInviteService{created: invite.Created{Email: "invited@example.com", Code: "invite-code"}, err: tc.err}
+			router := newInvitationRouter(&fakeAuthService{}, invites, fakeReadiness{})
+			request := httptest.NewRequest(http.MethodPost, "/api/invitations/lookup", strings.NewReader(tc.body))
+			request.Header.Set("Content-Type", "application/json")
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, request)
+			if response.Code != tc.status || response.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("status = %d, cache = %q, want %d and no-store", response.Code, response.Header().Get("Cache-Control"), tc.status)
+			}
+			if tc.status == http.StatusOK {
+				if response.Body.String() != "{\"email\":\"invited@example.com\"}\n" {
+					t.Fatalf("unexpected invitation lookup payload %s", response.Body)
+				}
+			} else if strings.Contains(response.Body.String(), "invited@example.com") {
+				t.Fatal("invited email disclosed on failure")
+			}
+		})
 	}
 }

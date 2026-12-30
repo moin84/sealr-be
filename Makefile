@@ -9,8 +9,8 @@ test-verbose:
 	go test -v ./...
 
 test-integration:
-	@DATABASE_URL="$${DATABASE_URL:-postgres://sealr:sealr@localhost:5432/sealr?sslmode=disable}" SEALR_RUN_INTEGRATION=1 go test ./internal/app -run 'TestStorageAppPostgres|TestSchemaReportIncludesUserColumns|TestProjectSchemaReport|TestProjectMembershipSchemaReport|TestProjectCreateAndUpdate|TestProjectListFilteringAndSingleProject|TestProjectInvitationsAndMemberships|TestSuperUserProvisioningFlow' -v
-	@DATABASE_URL="$${DATABASE_URL:-postgres://sealr:sealr@localhost:5432/sealr?sslmode=disable}" SEALR_RUN_INTEGRATION=1 go test ./internal/database -run TestMigrateIsIdempotent -v
+	@DATABASE_URL="$${DATABASE_URL:-postgres://sealr:sealr@localhost:5432/sealr?sslmode=disable}" SEALR_RUN_INTEGRATION=1 go test ./internal/app -run 'TestStorageAppPostgres|TestSchemaReportIncludesUserColumns|TestProjectSchemaReport|TestProjectMembershipSchemaReport|TestProjectSecrets|TestProjectSecretUpdateAndDelete|TestProjectCreateAndUpdate|TestProjectListFilteringAndSingleProject|TestWorkspaceInvitationsAndMemberships|TestSuperUserProvisioningFlow|TestPasswordRecoveryAndChange' -v
+	@DATABASE_URL="$${DATABASE_URL:-postgres://sealr:sealr@localhost:5432/sealr?sslmode=disable}" SEALR_RUN_INTEGRATION=1 go test ./internal/database -run 'TestMigrateIsIdempotent|TestWorkspaceMigrationPreservesLegacyData' -v
 
 lint:
 	@files=$$(gofmt -l .); if [ -n "$$files" ]; then echo "gofmt needed:"; echo "$$files"; exit 1; fi

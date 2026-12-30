@@ -28,7 +28,7 @@ var (
 // SessionRepository is the port for session persistence. Only SHA-256 hashes
 // of tokens are stored.
 type SessionRepository interface {
-	Create(ctx context.Context, tokenHash, userID string, expiresAt time.Time) error
+	Create(ctx context.Context, tokenHash, userID, passwordHash string, expiresAt time.Time) error
 	Load(ctx context.Context, tokenHash string) (userID string, expiresAt time.Time, err error)
 	Delete(ctx context.Context, tokenHash string) error
 }
@@ -153,7 +153,7 @@ func (s *AuthService) startSession(ctx context.Context, found user.User) (LoginR
 		return LoginResult{}, err
 	}
 	expiresAt := time.Now().UTC().Add(s.ttl)
-	if err := s.sessions.Create(ctx, tokenHash, found.ID.String(), expiresAt); err != nil {
+	if err := s.sessions.Create(ctx, tokenHash, found.ID.String(), found.PasswordHash, expiresAt); err != nil {
 		return LoginResult{}, err
 	}
 	return LoginResult{User: found, Token: token, ExpiresAt: expiresAt}, nil

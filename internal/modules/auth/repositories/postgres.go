@@ -23,15 +23,22 @@ func NewSessionRepository(pool *pgxpool.Pool) *SessionRepository {
 }
 
 // Create stores the token digest and user association.
-func (r *SessionRepository) Create(ctx context.Context, tokenHash, userID string, expiresAt time.Time) error {
+func (r *SessionRepository) Create(ctx context.Context, tokenHash, userID, passwordHash string, expiresAt time.Time) error {
 	userUUID, err := uuid.Parse(userID)
 	if err != nil {
 		return err
 	}
-	_, err = r.pool.Exec(ctx, `
+	result, err := r.pool.Exec(ctx, `
 		INSERT INTO sessions (token_hash, user_id, expires_at)
-		VALUES ($1, $2, $3)`, tokenHash, userUUID, expiresAt)
-	return err
+		SELECT $1, id, $3 FROM users WHERE id = $2 AND password = $4 AND status = 'active' FOR UPDATE`,
+		tokenHash, userUUID, expiresAt, passwordHash)
+	if err != nil {
+		return err
+	}
+	if result.RowsAffected() == 0 {
+		return auth.ErrInvalidCredentials
+	}
+	return nil
 }
 
 // Load returns the user and expiry for a valid, unexpired token digest.

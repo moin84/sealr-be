@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"sealr/internal/config"
@@ -23,6 +24,7 @@ type invitationResponse struct {
 }
 
 type InviteService interface {
+	LookupEmail(ctx context.Context, code string) (string, error)
 	Create(ctx context.Context, email string, expiresAt time.Time) (invite.Created, error)
 }
 
@@ -69,4 +71,33 @@ func (h *invitationHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Email:     created.Email,
 		ExpiresAt: created.ExpiresAt,
 	})
+}
+
+type invitationLookupHandler struct {
+	invite InviteService
+}
+
+func (h *invitationLookupHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	var request struct {
+		Code string `json:"code"`
+	}
+	if !decodeJSON(w, r, &request) {
+		return
+	}
+	if strings.TrimSpace(request.Code) == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "Code is required.")
+		return
+	}
+	email, err := h.invite.LookupEmail(r.Context(), request.Code)
+	switch {
+	case errors.Is(err, invite.ErrInvalidCode):
+		writeError(w, http.StatusForbidden, "setup_required", "This invitation is invalid, expired, or already used.")
+	case err != nil:
+		writeError(w, http.StatusInternalServerError, "internal_error", "An unexpected error occurred.")
+	default:
+		writeJSON(w, http.StatusOK, struct {
+			Email string `json:"email"`
+		}{Email: email})
+	}
 }

@@ -86,30 +86,9 @@ Constraints/indexes:
 - `project_members_user_idx` on (`user_id`).
 - `project_members_project_role_idx` on (`project_id`, `role`).
 
-## `project_invitations`
+## Archived project invitations
 
-Added by the same migration. These are separate from the `users.code` global invitation/bootstrap lifecycle.
-
-| Column | Type | Nullable | Default | Notes |
-| --- | --- | --- | --- | --- |
-| `id` | `uuid` | no | `gen_random_uuid()` | Primary key. |
-| `project_id` | `uuid` | no | — | References `projects(id)`; cascade delete. |
-| `email` | `text` | no | — | Normalized invitee email. |
-| `role` | `text` | no | — | `project_admin` or `member` (CHECK). |
-| `can_view` / `can_update` / `can_add` / `can_delete` | `boolean` | no | `true` / `false` / `false` / `false` | Invited permissions; project admins all true; members view true. |
-| `code` | `text` | no | — | SHA-256 hex of the single-use invitation code (never plaintext). Unique; CHECK that it is 64 hex chars. |
-| `code_expires_at` | `timestamptz` | no | — | Expiry. |
-| `used_at` | `timestamptz` | yes | — | Set when redeemed; NULL while pending. |
-| `created_at` / `updated_at` | `timestamptz` | no | `CURRENT_TIMESTAMP` | Row timestamps. |
-
-Constraints/indexes:
-
-- `project_invitations_code_key` UNIQUE (`code`).
-- `project_invitations_permissions_check` CHECK like `project_members`.
-- `project_invitations_pending_key` UNIQUE INDEX on (`project_id`, `email`) WHERE `used_at IS NULL` (one pending invitation per project/email).
-- `project_invitations_email_idx` on (`email`).
-
-Redemption creates the user (if new) and inserts the membership in one transaction while consuming the invitation; a used/expired/email-mismatched code or an existing membership is rejected.
+Migration `20261228140000_workspace_invitations.sql` renames `project_invitations` to `legacy_project_invitations`. The archive retains historical rows. The API uses only workspace codes on `users`, so old project invitation links expire at upgrade. Previously joined memberships remain in `project_members`. Reissue outstanding invitations at workspace level and reassign their projects.
 
 ## `schema_migrations`
 
@@ -117,7 +96,7 @@ The migration runner's ledger (`version`, checksum, applied_at). It is not an ap
 
 ## Invitation/bootstrap code tracking
 
-There is no `super_user_codes` or `invitations` table. The `users` row tracks bootstrap and global invitation state. Project invitations use `project_invitations`.
+There is no `super_user_codes` or `invitations` table. The `users` row tracks bootstrap and workspace invitation state.
 
 - A pending invitation has a random high-entropy code, stored as `users.code` (SHA-256 hash), an expiry in `code_expires_at`, and NULL `code_used_at`.
 - Creating/renewing an invitation for an email inserts or updates that pending user row. The plaintext code/link is returned once by `POST /api/invitations` (requires an active super-admin session).
@@ -125,7 +104,7 @@ There is no `super_user_codes` or `invitations` table. The `users` row tracks bo
 - The first super admin uses `SUPER_USER_CODE`. Startup creates/refreshes a pending bootstrap row with a placeholder email (`superuser+<uuid>@sealr.invalid`), the code hash, NULL expiry, and NULL used-at. The first signup with that code activates it as `super_admin`/`active` and sets `code_used_at`. Before a super admin exists, only the bootstrap code is accepted; after that, only invitation codes are accepted.
 - The bootstrap code is closed/used when the super admin is activated. Startup `Ensure` closes any pending bootstrap rows and marks the super admin row's code used. Once a super admin exists, the gate stays closed; new signups must use invitations.
 - Trade-off of tracking codes on the user row: hard-deleting the super admin removes the bootstrap code marker with it, so that deleted row cannot prove the old bootstrap code was used. Deactivating the super admin keeps the row and the used marker; the current smoke/integration tests use deactivation for that check. Invitation codes belong to their user rows for the same reason.
-- Project invitations are not stored on `users`: they live in `project_invitations` with a SHA-256 code and are redeemed into `project_members` (see above). The `users.code` lifecycle remains for bootstrap and global invitations.
+- Project assignments store the stable account UUID. A pending account becomes authorized when its workspace invitation is redeemed. No new project rows are required during activation.
 
 ## Sample final schema essentials
 
@@ -189,29 +168,6 @@ CREATE TABLE project_members (
 CREATE INDEX project_members_user_idx ON project_members (user_id);
 CREATE INDEX project_members_project_role_idx ON project_members (project_id, role);
 
-CREATE TABLE project_invitations (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    project_id UUID NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
-    email TEXT NOT NULL,
-    role TEXT NOT NULL CHECK (role IN ('project_admin', 'member')),
-    can_view BOOLEAN NOT NULL DEFAULT true,
-    can_update BOOLEAN NOT NULL DEFAULT false,
-    can_add BOOLEAN NOT NULL DEFAULT false,
-    can_delete BOOLEAN NOT NULL DEFAULT false,
-    code TEXT NOT NULL,
-    code_expires_at TIMESTAMPTZ NOT NULL,
-    used_at TIMESTAMPTZ,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT project_invitations_code_key UNIQUE (code),
-    CONSTRAINT project_invitations_code_hash_check CHECK (code ~ '^[0-9a-f]{64}$'),
-    CONSTRAINT project_invitations_permissions_check CHECK (
-        (role = 'project_admin' AND can_view AND can_update AND can_add AND can_delete)
-        OR (role = 'member' AND can_view)
-    )
-);
-CREATE UNIQUE INDEX project_invitations_pending_key ON project_invitations (project_id, email) WHERE used_at IS NULL;
-CREATE INDEX project_invitations_email_idx ON project_invitations (email);
 ```
 
 The API stores no plaintext passwords, raw session tokens, or invitation/bootstrap plaintext codes. Codes are stored only as SHA-256 hashes and looked up by hash; the bootstrap code is compared through the pending user row lookup. Never log plaintext codes or passwords.
@@ -234,4 +190,24 @@ Root Compose applies pending migrations at startup when `AUTO_MIGRATE=true`. For
 SELECT version, applied_at FROM schema_migrations ORDER BY version;
 ```
 
-A fresh install records the baseline, projects, membership and project details migrations. On checksum drift, stop and compare the deployed files with their original versions. Preserve the ledger and add future changes in new migrations. See the [deployment guide](../../README.md#deploy-on-a-public-host).
+A fresh install records the baseline, projects, membership, project details, project secrets, encryption check, workspace invitation, secret history, and password recovery migrations. On checksum drift, stop and compare the deployed files with their original versions. Preserve the ledger and add future changes in new migrations. See the [deployment guide](../../README.md#deploy-on-a-public-host).
+
+## Project environments and secrets
+
+The append-only migration `20261228120000_project_secrets.sql` adds three tables.
+
+| Table | Columns | Constraints |
+| --- | --- | --- |
+| `project_environments` | `id`, `project_id`, `name`, `created_at` | Unique name within a project. |
+| `project_environment_members` | `project_id`, `environment_id`, `user_id`, `can_add` | One grant per scoped environment and member. Composite foreign keys require an environment and project membership in the same project. Removing either cascades to its grants. |
+| `project_secrets` | `id`, `project_id`, `environment_id`, `key`, `ciphertext`, `created_at` | Unique key within the scoped environment. A composite foreign key ties every secret to an environment in its own project. Deleting the environment cascades to its secrets. |
+
+The append-only migration `20261228130000_secret_encryption_check.sql` adds the singleton `secret_encryption_check` table. It holds a 32-byte HMAC check derived from the deployment key. Startup serializes first-time registration and verifies existing ciphertext before recording the check on an upgraded database.
+
+The append-only migration `20261228150000_secret_history.sql` adds `project_secret_history`. Each event stores the action, secret UUID, timestamp, author ID, author name and email at the time of the change, and before and after key/ciphertext snapshots. Create events have no prior snapshot and delete events have no new snapshot. Each mutation commits with its event. Events survive deletion of individual secrets and cascade with the environment. Indexes support browsing an environment or filtering its history by secret UUID. Deployment starts recording new changes and leaves prior activity unrecorded.
+
+The deployment key stays outside PostgreSQL. Go's HKDF-SHA-256 derives a 256-bit key for each immutable project UUID with a versioned context. The API encrypts values with AES-256-GCM using a fresh random nonce. Authentication binds the ciphertext to the project, environment, secret ID, and secret key name. PostgreSQL holds the nonce and authentication tag inside `ciphertext`. Environment names, secret key names, and timestamps are stored as metadata.
+
+## Password recovery
+
+The append-only migration `20261229120000_password_recovery.sql` adds `users.invitation_recovery_used_at` and `password_recovery_codes`. The user timestamp closes invitation-based recovery on the first password change or reset. Recovery uses the existing invitation hash and expiry. The recovery code table stores a hash and expiry for the current operator-issued code per user. Password updates and session revocation commit in the same transaction as code invalidation.

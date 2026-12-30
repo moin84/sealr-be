@@ -58,16 +58,15 @@ func (f *fakeUserRepository) FindByCodeHash(_ context.Context, codeHash string) 
 	return user.User{}, user.ErrUserNotFound
 }
 
-func (f *fakeUserRepository) ActivatePending(_ context.Context, id uuid.UUID, email, name, passwordHash string, role string, codeUsedAt time.Time) (user.User, error) {
+func (f *fakeUserRepository) ActivatePending(_ context.Context, id uuid.UUID, email, name, passwordHash, codeHash string, codeUsedAt time.Time) (user.User, error) {
 	found, ok := f.byID[id]
-	if !ok || found.Status != user.StatusPending || found.Role != user.RoleUser {
+	if !ok || found.Status != user.StatusPending || found.Role != user.RoleUser || found.Code != codeHash {
 		return user.User{}, user.ErrUserNotFound
 	}
 	found.Email = user.NormalizeEmail(email)
 	found.Name = name
 	found.PasswordHash = passwordHash
 	found.Status = user.StatusActive
-	found.Role = role
 	found.CodeUsedAt = &codeUsedAt
 	f.byID[id] = found
 	f.byEmail[found.Email] = found
@@ -100,7 +99,7 @@ func newFakeSessionRepository() *fakeSessionRepository {
 	return &fakeSessionRepository{sessions: make(map[string]sessionEntry)}
 }
 
-func (f *fakeSessionRepository) Create(_ context.Context, tokenHash, userID string, expiresAt time.Time) error {
+func (f *fakeSessionRepository) Create(_ context.Context, tokenHash, userID, _ string, expiresAt time.Time) error {
 	if len(f.sessions) > 10_000 {
 		return errors.New("session store full")
 	}
@@ -261,7 +260,7 @@ func TestExpiredSessionIsRejected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newSessionToken: %v", err)
 	}
-	if err := sessions.Create(context.Background(), tokenHash, users.byEmail["demo@example.com"].ID.String(), time.Now().UTC().Add(-time.Hour)); err != nil {
+	if err := sessions.Create(context.Background(), tokenHash, users.byEmail["demo@example.com"].ID.String(), users.byEmail["demo@example.com"].PasswordHash, time.Now().UTC().Add(-time.Hour)); err != nil {
 		t.Fatalf("Create expired session: %v", err)
 	}
 	if _, _, err := service.UserFromToken(context.Background(), token); !errors.Is(err, ErrInvalidSession) {

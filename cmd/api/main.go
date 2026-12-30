@@ -26,6 +26,12 @@ func main() {
 				os.Exit(1)
 			}
 			return
+		case "password-recovery-code":
+			if err := runPasswordRecoveryCode(os.Args[2:]); err != nil {
+				fmt.Fprintf(os.Stderr, "password recovery code failed: %v\n", err)
+				os.Exit(1)
+			}
+			return
 		case "config":
 			if err := runConfig(); err != nil {
 				fmt.Fprintf(os.Stderr, "configuration failed: %v\n", err)

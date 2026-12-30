@@ -8,6 +8,7 @@ import (
 
 	"sealr/internal/modules/auth"
 	"sealr/internal/modules/project"
+	"sealr/internal/modules/secret"
 	"sealr/internal/modules/superuser"
 	"sealr/internal/modules/user"
 )
@@ -24,17 +25,19 @@ type Config struct {
 // Bundle is the composed persistence surface for the current modules. It is
 // the composition seam between the application and the PostgreSQL repository implementations.
 type Bundle struct {
-	Users       user.Repository
-	Projects    project.Repository
-	Members     project.MembershipRepository
-	Invitations project.InvitationRepository
-	Sessions    auth.SessionRepository
-	SuperUser   superuser.Store
-	Ping        func(context.Context) error
-	Migrate     func(context.Context) error
-	Verify      func(context.Context) error
-	Schema      func(context.Context) (SchemaReport, error)
-	Close       func()
+	Users     user.Repository
+	Workspace user.WorkspaceRepository
+	Projects  project.Repository
+	Secrets   secret.Repository
+	Members   project.MembershipRepository
+	Sessions  auth.SessionRepository
+	Passwords auth.PasswordRepository
+	SuperUser superuser.Store
+	Ping      func(context.Context) error
+	Migrate   func(context.Context) error
+	Verify    func(context.Context) error
+	Schema    func(context.Context) (SchemaReport, error)
+	Close     func()
 }
 
 // Open connects to PostgreSQL and wires the module repositories.

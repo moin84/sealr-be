@@ -2,7 +2,9 @@ package httpapi
 
 import (
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"log/slog"
+	"mime"
 	"net/http"
 
 	"sealr/internal/modules/user"
@@ -20,9 +22,9 @@ type sessionResponse struct {
 }
 
 type mePermissionsResponse struct {
-	CanCreateProjects      bool `json:"can_create_projects"`
-	CanUpdateProjects      bool `json:"can_update_projects"`
-	CanInviteProjectAdmins bool `json:"can_invite_project_admins"`
+	CanCreateProjects bool `json:"can_create_projects"`
+	CanUpdateProjects bool `json:"can_update_projects"`
+	CanManageMembers  bool `json:"can_manage_members"`
 }
 
 type permissionsHandler struct{}
@@ -35,9 +37,9 @@ func (h *permissionsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	isSuperAdmin := actor.Role == user.RoleSuperAdmin
 	writeJSON(w, http.StatusOK, mePermissionsResponse{
-		CanCreateProjects:      isSuperAdmin,
-		CanUpdateProjects:      isSuperAdmin,
-		CanInviteProjectAdmins: isSuperAdmin,
+		CanCreateProjects: isSuperAdmin,
+		CanUpdateProjects: isSuperAdmin,
+		CanManageMembers:  isSuperAdmin,
 	})
 }
 
@@ -71,11 +73,24 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, destination any) bool {
 	return true
 }
 
-func logRequest(logger *slog.Logger, requestID, method, path string, status int, elapsed int64) {
+func decodeStrictJSON(w http.ResponseWriter, r *http.Request, destination any) bool {
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json.")
+		return false
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	if err := jsonv2.UnmarshalRead(r.Body, destination, jsonv2.RejectUnknownMembers(true)); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "Request body must be a single valid JSON object with known fields.")
+		return false
+	}
+	return true
+}
+
+func logRequest(logger *slog.Logger, requestID, route string, status int, elapsed int64) {
 	logger.Info("http_request",
 		"request_id", requestID,
-		"method", method,
-		"path", path,
+		"route", route,
 		"status", status,
 		"duration_ms", elapsed,
 	)

@@ -29,6 +29,11 @@ func TestLoadMigrationsChecksChecksumAndOrder(t *testing.T) {
 		"20261225183000_projects.sql",
 		"20261225190000_project_memberships.sql",
 		"20261227130000_project_details.sql",
+		"20261228120000_project_secrets.sql",
+		"20261228130000_secret_encryption_check.sql",
+		"20261228140000_workspace_invitations.sql",
+		"20261228150000_secret_history.sql",
+		"20261229120000_password_recovery.sql",
 	}
 	if len(migrations) != len(wantVersions) {
 		t.Fatalf("loaded %d migrations, want %d", len(migrations), len(wantVersions))

@@ -56,7 +56,7 @@ type Repository interface {
 	FindByEmail(ctx context.Context, email string) (User, error)
 	FindByID(ctx context.Context, id uuid.UUID) (User, error)
 	FindByCodeHash(ctx context.Context, codeHash string) (User, error)
-	ActivatePending(ctx context.Context, id uuid.UUID, email, name, passwordHash string, role string, codeUsedAt time.Time) (User, error)
+	ActivatePending(ctx context.Context, id uuid.UUID, email, name, passwordHash, codeHash string, codeUsedAt time.Time) (User, error)
 	UpdatePendingInvitation(ctx context.Context, id uuid.UUID, codeHash string, codeExpiresAt time.Time) (User, error)
 }
 

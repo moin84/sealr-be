@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
@@ -12,20 +13,21 @@ import (
 // Config holds every runtime setting. Values come from the environment so the
 // same binary runs locally, in Docker, and in production without code changes.
 type Config struct {
-	Environment     string
-	Addr            string
-	DatabaseURL     string
-	CookieSecure    bool
-	SessionTTL      time.Duration
-	AllowedOrigins  []string
-	AutoMigrate     bool
-	LogLevel        string
-	LogFormat       string
-	BcryptCost      int
-	ShutdownTimeout time.Duration
-	SuperUserCode   string
-	FrontendURL     string
-	InvitationTTL   time.Duration
+	Environment         string
+	Addr                string
+	DatabaseURL         string
+	CookieSecure        bool
+	SessionTTL          time.Duration
+	AllowedOrigins      []string
+	AutoMigrate         bool
+	LogLevel            string
+	LogFormat           string
+	BcryptCost          int
+	ShutdownTimeout     time.Duration
+	SuperUserCode       string
+	SecretEncryptionKey []byte
+	FrontendURL         string
+	InvitationTTL       time.Duration
 }
 
 // Load reads and validates configuration from environment variables. It
@@ -96,7 +98,33 @@ func loadConfig(requireDatabaseURL bool) (Config, error) {
 
 	cfg.SuperUserCode = strings.TrimSpace(os.Getenv("SUPER_USER_CODE"))
 
+	key, err := loadSecretEncryptionKey()
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.SecretEncryptionKey = key
+
 	return cfg, nil
+}
+
+func loadSecretEncryptionKey() ([]byte, error) {
+	key := strings.TrimSpace(os.Getenv("SECRET_ENCRYPTION_KEY"))
+	if key == "" {
+		path := os.Getenv("SECRET_ENCRYPTION_KEY_FILE")
+		if path == "" {
+			return nil, nil
+		}
+		content, err := os.ReadFile(path)
+		if err != nil {
+			return nil, errors.New("could not read SECRET_ENCRYPTION_KEY_FILE")
+		}
+		key = strings.TrimSpace(string(content))
+	}
+	decoded, err := base64.StdEncoding.Strict().DecodeString(key)
+	if err != nil || len(decoded) != 32 {
+		return nil, errors.New("secret encryption requires a base64-encoded 32-byte key")
+	}
+	return decoded, nil
 }
 
 func getenv(key, fallback string) string {

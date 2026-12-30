@@ -16,7 +16,7 @@ For deployment, project roles and the browser onboarding flow, see the [workspac
 |---|--------|------|------|---------|-------|
 | 1 | `GET` | `/healthz` | none | `200` | Liveness probe; does not check the database. |
 | 2 | `GET` | `/readyz` | none | `200` | Readiness probe; checks PostgreSQL. `503` when unavailable. |
-| 3 | `POST` | `/api/register` | none | `201` | Creates/activates a user but does not start a session; log in with `POST /api/session` afterward. The dedicated `POST /api/project-invitations/redeem` starts a session. Always requires a non-empty `code`: bootstrap before a super admin, invitation after. Missing code `400`; invalid/used/expired/mismatched `403`; existing email `409`. |
+| 3 | `POST` | `/api/register` | none | `201` | Creates/activates a user but does not start a session; log in with `POST /api/session` afterward. Always requires a non-empty `code`: bootstrap before a super admin, invitation after. Missing code `400`; invalid/used/expired/mismatched `403`; existing email `409`. |
 | 4 | `POST` | `/api/session` | none | `200` | Login; starts a session. |
 | 5 | `POST` | `/api/session/logout` | optional cookie | `200` | Revokes the session and clears the cookie; idempotent. |
 | 6 | `GET` | `/user/me` | session cookie | `200` | Current authenticated user. |
@@ -24,20 +24,19 @@ For deployment, project roles and the browser onboarding flow, see the [workspac
 | 8 | `POST` | `/api/invitations` | active super-admin session | `201` | Creates/renews a pending invitation; returns the plaintext code/link once. `403 forbidden` without a super-admin session; `409 email_exists` for an existing account. |
 | 9 | `POST` | `/api/projects` | active super-admin session | `201` | Creates a project from a required name; generates a unique slug and defaults to `active`. `400` for a blank/oversized name; `403` without a super-admin session. |
 | 10 | `PATCH`/`PUT` | `/api/projects/{id}` | active super-admin session | `200` | Partially updates `name`, `description` or `status` (`active`/`draft`/`archived`/`inactive`); renaming regenerates the slug, `PUT` is an alias. `400` for invalid/empty fields or no changes; `404` for an unknown id; `403` without a super-admin session. |
-| 11 | `GET` | `/api/projects` | active session (any role) | `200` | Lists a super admin's projects or a regular user's member projects with id/name/slug/status/created_at/updated_at and the actual `member_count`. `401` without a session. |
+| 11 | `GET` | `/api/projects` | active session (any role) | `200` | Lists a super admin's projects or a regular user's member projects with id/name/slug/status/created_at/updated_at and the actual `member_count`. Supports `limit` (default 20, max 100), `offset`, `q` (name/slug), `status`, and `sort` (`created-desc`, `created-asc`, `name-asc`, `name-desc`). Returns `{items,total,limit,offset,has_more}`. `401` without a session. |
 | 12 | `GET` | `/api/projects/{id}` | active super-admin session, or a member of the project | `200` | Returns one project with `member_count`. `403` for a regular user who is not a member; `404` for an unknown id. |
-| 13 | `POST` | `/api/projects/{projectID}/invitations` | active super-admin or project-admin session of the project | `201` | Creates/renews a project invitation and returns the plaintext code/link once. Super admins may invite only `project_admin`; project admins may invite only `member` with `view`/`update`/`add`/`delete` (`view` forced true). `400` invalid role/expiry/permissions; `403` forbidden; `404` unknown project; `409 already_member`/`email_exists`. |
-| 14 | `POST` | `/api/project-invitations/redeem` | none (code + email; password for existing accounts) | `200` | Redeems a single-use project invitation, creating the user when new or verifying the password for an existing account, adds the membership, and starts a session. `400` invalid/expired/used/mismatched code; `401` invalid credentials; `409 already_member`. |
-| 15 | `GET` | `/api/projects/{projectID}/members` | active project member or super admin | `200` | Lists memberships with user email/name, role, and `view`/`update`/`add`/`delete` permissions. `403` non-member; `404` unknown project. |
-| 16 | `GET` | `/api/me/permissions` | active session | `200` | Returns project creation, editing and project-admin invitation capabilities. |
+| 13 | `POST` | `/api/projects/{projectID}/members` | active super-admin session | `201` | Assigns a project role to a pending or active workspace account. Super admins cannot be targets (`403`) and are excluded from project rosters. |
+| 15 | `GET` | `/api/projects/{projectID}/members` | active project member or super admin | `200` | Lists memberships with user email/name, role, and `view`/`update`/`add`/`delete` permissions. Supports `limit`/`offset`/`q`/`role`/`status`/`sort`; returns `{items,total,limit,offset,has_more}`. Super admins are excluded from the roster. `403` non-member; `404` unknown project. |
+| 16 | `GET` | `/api/me/permissions` | active session | `200` | Returns project creation, editing and member management capabilities. |
 
-The API uses `PATCH` for partial project updates (with `PUT` as an alias); there are no `DELETE` routes. The API exposes email/password registration/login, logout, current user, health/readiness probes, super-admin invitation creation, project creation/update/list, project-scoped invitations and redemption (super admins invite project admins; project admins invite members with chosen permissions), and project membership listings. Normal signup is closed: `POST /api/register` always requires a non-empty `code` and accepts a bootstrap code, a global invitation code, or a project invitation code. There is no password reset, email verification/sending, account-lockout, or rate-limiting endpoint.
+The API uses `PATCH` for partial project updates, with `PUT` as an alias. Signup requires a bootstrap code for the first super admin and a workspace invitation code afterward. Super admins manage workspace invitations and project assignments separately.
 
 ## Authentication and sessions
 
 Authentication uses an `HttpOnly` session cookie named `sealr_session`; there is no bearer token or `Authorization` header.
 
-- `POST /api/session` and `POST /api/project-invitations/redeem` set the cookie. A successful `POST /api/register` does not; log in afterward.
+- `POST /api/session` sets the cookie. A successful `POST /api/register` does not; log in afterward.
 - Send the cookie back on `/user/me` or `/api/session/me`, for example with `Cookie: sealr_session=<token>`. Browsers and Postman's cookie jar handle this automatically.
 - Cookie attributes: `Path=/`, `HttpOnly`, `SameSite=Lax`, and `Secure` when `COOKIE_SECURE=true`. The default is `false` in development and `true` in production. `Max-Age`/`Expires` come from `SESSION_TTL` (default `168h`, minimum `1m`).
 - Session tokens are 256-bit random values; only their SHA-256 digests are stored server-side. Only `active` accounts can authenticate; pending and inactive accounts cannot. Deactivating a user revokes existing sessions.
@@ -84,7 +83,7 @@ Errors use a consistent JSON object:
 | `401` | `invalid_credentials` | Login or project-invitation redemption failed (wrong password/inactive account). Generic; does not reveal whether the email exists. |
 | `401` | `unauthorized` | Missing, invalid, or expired session on a protected route. |
 | `403` | `setup_required` | Signup is closed or the super-user code is missing, invalid, or used. |
-| `403` | `forbidden` | Not authorized for the action (including a non-member/non-super-admin project invitation) or request origin not allowed. |
+| `403` | `forbidden` | Not authorized for the action (including a non-member project read or a non-super-admin assignment) or request origin not allowed. |
 | `404` | `not_found` | Unknown project id on project routes. |
 | `409` | `email_exists` | The email is already registered or is a pending/inactive account. |
 | `409` | `already_member` | The user is already a member of the project or the invitation was already redeemed. |
@@ -100,9 +99,9 @@ Errors use a consistent JSON object:
 - `projects.status` defaults to `active` on creation. Valid labels are `active`, `draft`, `archived` and `inactive`. Status does not change membership or access.
 - Renaming a project (supplying `name`) regenerates its slug using the same rules and collision suffixes; supplying only `status` keeps the current slug. The slug is not a request field.
 - A project update must include at least one of `name` or `status`; otherwise the error is `name or status is required`.
-- `invitations.role`: `project_admin` (or the `admin` alias) or `member`. Super admins may invite only project admins; project admins may invite only members. An out-of-role invitation returns `403 forbidden`; an unknown role returns `400 invalid_request` with `role must be project_admin or member`.
-- `invitations.permissions`: optional object with `view`, `update`, `add`, and `delete` booleans. Members always receive `view: true`; `update`/`add`/`delete` come from the request (missing booleans default false). Project admins receive all four. Invalid JSON types produce `400 invalid_request`.
-- Project invitations are single-use, email-bound, and expire after `INVITATION_TTL` (default `168h`). Redeeming requires the matching email and, for an existing account, that account's password; a new account requires `name` and `password`. Reuse, expiry, email mismatch, and unknown codes return `400 invalid_request`; an already-member redemption returns `409 already_member`.
+- Project assignment `role`: `project_admin` or `member`. Only super admins assign workspace users. Unknown roles return `400 invalid_request`.
+- Project assignment `permissions`: members always have View, and Update, Add and Delete default to false. Project admins receive all four permissions.
+- Workspace invitations are single-use, email-bound, and expire after `INVITATION_TTL` (default `168h`).
 - A user may have memberships in many projects (including project admin in multiple projects), and multiple project admins per project are allowed. Membership is per project and is not the global `users.role` (which remains `user` or `super_admin`).
 - Emails are normalized to lowercase before storage and lookup; duplicates are rejected with `409`.
 
@@ -113,6 +112,7 @@ Errors use a consistent JSON object:
 | `DATABASE_URL` | required | PostgreSQL connection string. |
 | `SUPER_USER_CODE` | empty | Single-use first-super-admin bootstrap code. Required to open signup before a super admin exists; after that, invitation codes are used. Shown only as set/not-set by `api config`. Trimmed of surrounding whitespace. |
 | `FRONTEND_URL` | `http://localhost:5173` | Base URL for invitation links (`/join?code=...`). Set to the public frontend origin in production. |
+| `SECRET_ENCRYPTION_KEY` / `SECRET_ENCRYPTION_KEY_FILE` | unset | Base64-encoded 32-byte deployment key or a mounted file containing it. The environment value takes precedence. |
 | `INVITATION_TTL` | `168h` | Default invitation lifetime; must be positive. |
 | `APP_ENV` | `development` | `production` enables `COOKIE_SECURE=true` by default. |
 | `COOKIE_SECURE` | `false` in development, `true` in production | Sets the `Secure` cookie flag. |
@@ -170,11 +170,11 @@ Used by deployments and container health checks.
 {
   "can_create_projects": true,
   "can_update_projects": true,
-  "can_invite_project_admins": true
+  "can_manage_members": true
 }
 ```
 
-A super admin receives `true` for all three; a regular user receives `false` for all three. The frontend uses `can_create_projects`/`can_update_projects` to show project creation/editing and `can_invite_project_admins` to show project-admin invitations; project-admin member invitations are derived from the current user's membership in `GET /api/projects/{id}/members`. Missing/invalid sessions return `401`.
+A super admin receives `true` for all three. A regular user receives `false` for all three. `can_manage_members` enables workspace invitations and project assignments. Missing or invalid sessions return `401`.
 
 ## 3. `POST /api/register`
 
@@ -231,7 +231,7 @@ curl -i -X POST "$BASE_URL/api/register" \
 {"user":{"name":"Grace Hopper","email":"grace@example.com"}}
 ```
 
-The email must match the invitation's email. The pending user is activated as a normal `user`, `code_used_at` is set, but no session is started; log in with `POST /api/session` afterward. The dedicated `POST /api/project-invitations/redeem` starts a session. The code is single-use; reusing it returns `403`.
+The email must match the invitation's email. The pending user is activated as a normal `user`, `code_used_at` is set, but no session is started; log in with `POST /api/session` afterward. The code is single-use; reusing it returns `403`.
 
 ### Missing code
 
@@ -304,7 +304,7 @@ An invitation code whose `email` does not match the supplied email returns `403`
 | `409` | `email_exists` | `An account with this email already exists.` (bootstrap path) |
 | `500` | `internal_error` | `An unexpected error occurred.` |
 
-Successful registration does not set a session cookie; call `POST /api/session` to log in. The dedicated `POST /api/project-invitations/redeem` sets a cookie.
+Successful registration does not set a session cookie; call `POST /api/session` to log in.
 
 ## 3b. `POST /api/invitations`
 
@@ -536,7 +536,7 @@ curl -i -b cookies.txt -X PATCH "$BASE_URL/api/projects/<PROJECT_ID>" \
 ]
 ```
 
-Projects are ordered newest first (`created_at`, then id). `member_count` is the number of rows in `project_members` (project admins and members). The dashboard searches names and slugs and filters by status in the browser. There is no pagination; the list is filtered server-side: a super admin sees every project, while a regular user sees only the projects they belong to. Errors: `401 unauthorized` without a valid session; `500 internal_error` for unexpected failures. See section 9 for invitations and membership listings.
+Projects are ordered by the requested sort (newest first by default). `member_count` is the number of active assigned accounts. The API returns one page as `{items,total,limit,offset,has_more}`; `limit` defaults to 20 and is capped at 100, and the dashboard sends `q`, `status`, and `sort` and follows `has_more` with `offset`. Errors: `401 unauthorized` without a valid session; `500 internal_error` for unexpected failures. See section 9 for project assignments and membership listings.
 
 ### Project API example
 
@@ -582,116 +582,25 @@ Example:
 curl -i -b member.txt "$BASE_URL/api/projects/<PROJECT_ID>"
 ```
 
-## 9. Project memberships and invitations
+## 9. Project assignments
 
-A project membership ties a user to a project with a role and four permissions (`view`, `update`, `add`, `delete`). Every member has `view`; project admins have all four. Super admins can invite only project admins; project admins can invite only members. Users can hold memberships in many projects, and multiple project admins per project are allowed. The global `users.role` remains `user`/`super_admin`; project roles live in `project_members`.
+### 9.1 `POST /api/projects/{projectID}/members`
 
-Project invitations are project-scoped, single-use, email-bound, and expire after `INVITATION_TTL` (default 168h). Only the SHA-256 code hash is stored. The invite response includes the plaintext `code` and a `/join?code=...` link once.
-
-### 9.1 `POST /api/projects/{projectID}/invitations`
-
-**Auth:** active super-admin session or a session for a user who is a `project_admin` of the target project. Request:
+Requires an active super-admin session. Assign a pending or active workspace account to this project by email.
 
 ```json
-{
-  "email": "member@example.com",
-  "role": "member",
-  "permissions": {"view": false, "update": true, "add": false, "delete": true}
-}
+{"email":"grace@example.com","role":"member","permissions":{"add":true}}
 ```
 
-| Field | Type | Required | Rules |
-|-------|------|----------|-------|
-| `email` | string | yes | Valid, normalized email. |
-| `role` | string | yes | `project_admin` (or `admin`) for super admins; `member` for project admins. Super admins cannot invite members; project admins cannot invite project admins (`403`). |
-| `permissions` | object | no | `view`/`update`/`add`/`delete` booleans. For members, `view` is forced true and the other three come from the request (missing defaults false). For project admins, all four are true. |
+Choose `member` or `project_admin` independently for each project. Members always have View, and Update, Add and Delete default to false. Project admins receive all four permissions.
 
-Response `201 Created`:
+The response is `201 Created` with the roster entry below. A pending assignment takes effect as soon as workspace signup succeeds. An assignment to an active account appears on its next project-list request, including requests from existing sessions. A duplicate returns `409 already_member` and keeps the assigned role and permissions. Use `POST /api/invitations` first for an unknown email. Assigning an unknown or ineligible account returns `404 account_unavailable`; assigning a super admin returns `403 forbidden` because super admins cannot be project members. An unknown project returns `404 not_found`, an invalid role returns `400 invalid_request`, and other callers receive `403 forbidden`.
 
-```json
-{
-  "id": "...",
-  "project_id": "...",
-  "email": "member@example.com",
-  "role": "member",
-  "permissions": {"view": true, "update": true, "add": false, "delete": true},
-  "code": "...",
-  "link": "http://localhost:5173/join?code=...",
-  "expires_at": "...",
-  "created_at": "..."
-}
-```
+### 9.2 `GET /api/projects/{projectID}/members`
 
-Creating/renewing an invitation for the same email/project replaces the pending code/expiry/settings. If the email is already an active member of the project, the response is `409 already_member`; an existing pending/inactive account returns `409 email_exists`. Unknown project → `404`; non-super-admin/non-project-admin or out-of-role → `403`; invalid role/expiry → `400`.
+Returns a page `{items,total,limit,offset,has_more}`. Each entry includes `id`, `user_id`, `email`, `name`, `role`, `permissions`, `status`, `created_at`, and `updated_at`. Joined members have `status:"joined"`. Super admins also see pending assignments with `status:"invited"`, a null `user_id`, and an invitation expiry. Supports `limit`/`offset`/`q`/`role`/`status`/`sort`. Super admins are excluded from project rosters; project counts and regular member rosters include active assigned accounts.
 
-### 9.2 `POST /api/project-invitations/redeem`
-
-**Auth:** none (the code and email are the invite credential; existing accounts also require their password). Request:
-
-```json
-{"code":"...", "email":"member@example.com", "name":"New Member", "password":"password123"}
-```
-
-`name` is required only when the email has no account; for an existing account it is ignored and `password` must match. On success the API creates the account (if new), adds the membership, consumes the invitation atomically, starts a session (`Set-Cookie: sealr_session=...`), and returns `200`:
-
-```json
-{
-  "user": {"name": "New Member", "email": "member@example.com"},
-  "membership": {
-    "id": "...",
-    "project_id": "...",
-    "role": "member",
-    "permissions": {"view": true, "update": true, "add": false, "delete": true},
-    "created_at": "...",
-    "updated_at": "..."
-  }
-}
-```
-
-The same flow works through `POST /api/register` with the project invitation code (the join page). Errors: `400 invalid_request` for unknown/expired/used/email-mismatched codes; `401 invalid_credentials` for a wrong password/inactive account; `409 already_member` if the user is already a member; `400 invalid_request` for an invalid name/password for a new user.
-
-### 9.3 `GET /api/projects/{projectID}/members`
-
-**Auth:** any active project member (project admin or member) or super admin. Returns `200 OK`:
-
-```json
-{
-  "project_id": "...",
-  "members": [
-    {"id": "...", "user_id": "...", "email": "admin@example.com", "name": "Project Admin", "role": "project_admin", "status": "joined", "permissions": {"view": true, "update": true, "add": true, "delete": true}, "created_at": "...", "updated_at": "..."}
-  ]
-}
-```
-
-Pending invitations appear in `members` with `status: "invited"`, their invitation ID, email, role, permissions and `invitation_expires_at`. Their `user_id` is null and `name` is empty. Only unused, unexpired invitations appear. Once accepted, the joined member replaces the invitation. Project member counts include joined members only. Copyable links and codes come from the invitation creation or renewal response.
-
-Non-members get `403 forbidden`; unknown projects get `404 not_found`.
-
-### Membership/invitation example
-
-```bash
-# Set PROJECT_ID to the project UUID. Use the super admin cookie jar from login.
-ADMIN_CODE=$(curl -s -b cookies.txt -X POST "$BASE_URL/api/projects/$PROJECT_ID/invitations" \
-  -H 'Content-Type: application/json' \
-  -d '{"email":"project-admin@example.com","role":"project_admin"}' | jq -r '.code')
-
-# The project admin redeems and starts a session
-curl -fsS -c project-admin.txt -X POST "$BASE_URL/api/project-invitations/redeem" \
-  -H 'Content-Type: application/json' \
-  -d "{\"code\":\"$ADMIN_CODE\",\"email\":\"project-admin@example.com\",\"name\":\"Project Admin\",\"password\":\"password123\"}"
-
-# The project admin invites a member with chosen permissions (view is forced on)
-MEMBER_CODE=$(curl -s -b project-admin.txt -X POST "$BASE_URL/api/projects/$PROJECT_ID/invitations" \
-  -H 'Content-Type: application/json' \
-  -d '{"email":"member@example.com","role":"member","permissions":{"view":false,"update":true,"add":false,"delete":true}}' | jq -r '.code')
-
-# Accept the member invitation before checking the membership list.
-printf '%s' "$MEMBER_CODE" | jq -Rs '{code:.,email:"member@example.com",name:"Team Member",password:"example-password"}' |
-  curl -fsS -H 'Content-Type: application/json' --data-binary @- "$BASE_URL/api/register"
-curl -s -b project-admin.txt "$BASE_URL/api/projects/$PROJECT_ID/members"
-```
-
-A regular member can list members too (they have view), but cannot invite.
+During upgrade, previously joined memberships and workspace invitation links carry over. Outstanding project-specific links are retired. Issue a workspace invitation and assign the intended projects for users who still need access.
 
 ## End-to-end test sequence
 
@@ -731,17 +640,62 @@ Use a fresh, disposable API instance and the Bash shell with curl and jq. The ex
 
 The invitation above grants global account access. To grant a project role, use the membership example in section 9 with a signed-in super admin and a project ID.
 
-## Invitation/join-code flow (implemented)
+## Workspace invitation flow
 
-Invitation creation is `POST /api/invitations` with an active super-admin session. It returns a plaintext code/link once and stores only the SHA-256 hash. Redemption is `POST /api/register` with the matching email and code; pending, unexpired, unused codes activate the user but do not start a session (log in afterward). Codes are single-use and expire according to `INVITATION_TTL`. There is no open normal signup. Project-scoped invitations use `POST /api/projects/{projectID}/invitations` and are redeemed with `POST /api/project-invitations/redeem` (or `POST /api/register` with the code); they add a project membership with the invited role/permissions, and the dedicated redeem starts a session. See sections 3, 3b, 8, 9, and `FEATURES.md`.
+Create or renew a workspace invitation through `POST /api/invitations`. Assign projects through `POST /api/projects/{projectID}/members`. The recipient redeems the email-bound invitation through `POST /api/register` and signs in separately. Renewing an invitation keeps the pending user's project assignments.
 
 ## Postman setup
 
 - Create a collection variable `baseUrl` = `http://localhost:8080`.
-- Use the cookie jar (Postman's default) so `Set-Cookie` from `/api/session` or `/api/project-invitations/redeem` is sent automatically on `/user/me`, `/api/session/me`, and logout. `/api/register` does not set a cookie. Alternatively, copy the `sealr_session` value into a `Cookie` header.
+- Use the cookie jar (Postman's default) so `Set-Cookie` from `/api/session` is sent automatically on `/user/me`, `/api/session/me`, and logout. `/api/register` does not set a cookie. Alternatively, copy the `sealr_session` value into a `Cookie` header.
 - For POST/PUT/PATCH/DELETE requests, choose **Body → raw → JSON** and set `Content-Type: application/json`. No `Authorization` header is needed.
 - To create an invitation, authenticate as a super admin, send `POST /api/invitations` with `{"email":"..."}`, and save the returned `code`/`link` for the invitation flow.
-- For project roles, authenticate as a super admin or project admin, send `POST /api/projects/{projectID}/invitations` with `email`, `role`, and optional `permissions`, then redeem the returned code with `POST /api/project-invitations/redeem` (or `/api/register`). `GET /api/projects/{projectID}/members` lists roles/permissions.
+- To assign a project role, authenticate as a super admin and send `POST /api/projects/{projectID}/members` with the workspace email, role, and optional permissions. Read the roster via `GET /api/projects/{projectID}/members`.
 - If Postman or a proxy sends an `Origin` that is not in `ALLOWED_ORIGINS`, unsafe requests return `403 forbidden`. Either omit `Origin` or add the origin to `ALLOWED_ORIGINS` and restart the API.
 - For local HTTP testing, make sure `COOKIE_SECURE=false`; a `Secure` cookie will not be sent back over plain HTTP by browsers. Postman generally follows the same cookie rules.
 - Reset/clear cookies between independent test runs when you need to test the `401` paths.
+
+## Project environments and secrets
+
+These routes use the active session cookie. The project admin role comes from membership in the target project. Super admins can use the existing project roster endpoint and receive `403 forbidden` on the routes below.
+
+All routes are relative to `/api/projects/{projectID}/environments`. Path IDs are UUIDs except for the numeric history event ID.
+
+| Method and suffix | Required access | Request and result |
+| --- | --- | --- |
+| `POST` on the base path | Project admin | `{"name":"prod"}` → `201` with `id`, `project_id`, `name`, `created_at`, and `can_add`. Names are trimmed, lowercased, and unique per project. Use 1–63 ASCII letters, digits, underscores, or hyphens, starting with a letter or digit. |
+| `GET` on the base path | Project member | `200` with an array of environments. Project admins see all environments. Members see environments with an explicit grant. `can_add` reflects both Add permissions for regular members. |
+| `PATCH /{environmentID}` | Project admin | `{"name":"production"}` → `200` with the updated environment. Renaming preserves the environment ID, grants, and encrypted secrets. |
+| `GET /{environmentID}/members` | Project admin | `200` with an array of explicit grants containing `user_id` and `add`. |
+| `PUT /{environmentID}/members/{userID}` | Project admin | `{"add":true}` → `204`. Creates or replaces the grant for a joined project member. Both boolean values grant reading. `false` grants reading only. |
+| `DELETE /{environmentID}/members/{userID}` | Project admin | `204`. Removes the grant and can be repeated. Project admins retain the access that comes from their role. |
+| `POST /{environmentID}/secrets` | Project admin or member with project and environment `add` | `{"key":"API_TOKEN","value":"example"}` → `201` with `id`, `key`, and `created_at`. |
+| `GET /{environmentID}/secrets` | Project admin or member with an environment grant | `200` with a page `{items,total,limit,offset,has_more}` of secret metadata. Supports `limit`/`offset`/`q`/`sort`. |
+| `PUT` or `PATCH /{environmentID}/secrets/{secretID}` | Project admin or member with project and environment `add` | `{"key":"API_TOKEN_V2","value":"new"}` → `200` with the updated metadata. Either field may be omitted to keep it unchanged; omitting both returns `400`. Changing the key re-encrypts under the new key and preserves `created_at`. Duplicate keys return `409` and preserve the stored value. |
+| `DELETE /{environmentID}/secrets/{secretID}` | Project admin or member with project and environment `add` | `204`. Removes the live secret and keeps its encrypted history. Deleting an absent secret returns `404`. |
+| `GET /{environmentID}/secrets/{secretID}` | Project admin or member with an environment grant | `200` with `id`, `key`, `created_at`, and the plaintext `value`. |
+
+| `GET /{environmentID}/secret-history` | Project admin or member with an environment grant | `200` with `entries` in newest-first order, up to 20 at a time. Pass the returned `next_before` as the `before` cursor to read older changes. Use `secret_id` to filter by a secret UUID, including a deleted secret. |
+| `GET /{environmentID}/secret-history/{eventID}/values` | Project admin | `200` with `previous_value` and `current_value`. An absent snapshot is `null`. An empty secret value is an empty string. |
+
+Each history entry has a string `id`, `secret_id`, `action` (`create`, `update`, or `delete`), `actor_id`, `actor_name`, `actor_email`, `changed_at`, `previous_key`, and `current_key`. An absent snapshot has a `null` key. A successful mutation and its history entry commit together. An update that leaves both the key and value identical produces no new event. Recording starts with this migration. Secrets already present acquire history from their first subsequent change.
+
+Secret keys are case-sensitive and unique within an environment. Use 1–128 ASCII letters, digits, or underscores, starting with a letter or underscore. Secret routes that take a body require `Content-Type: application/json` and return `415 unsupported_media_type` for other media types. They reject unknown fields, duplicate field names, and trailing JSON. Values must be JSON strings of at most 65,536 UTF-8 bytes. Empty strings and whitespace are preserved. Duplicate keys return `409 already_exists` and preserve the stored value. Secret creation, update, and list responses contain metadata only. All responses use `Cache-Control: no-store`.
+
+Missing sessions return `401 unauthorized`, missing permissions return `403 forbidden`, and resources absent from an authorized scope return `404 not_found`. Regular members receive the same `403` for an unknown environment and an environment without a grant. Invalid input returns `400 invalid_request`. Writes and reveals return `503 encryption_unavailable` when the deployment encryption key is unset. Keep the API behind HTTPS for deployed use.
+
+## Workspace members and invitation lookup
+
+- `GET /api/members` requires an active super-admin session. It returns `{items,total,overall_total,pending_count,limit,offset,has_more,super_admin}` for workspace accounts, including pending invitations. `items` contains regular members (the super admin is returned separately in `super_admin`), `total` is the filtered regular-member count, `overall_total` is the unfiltered regular-member count, and `pending_count` is the unfiltered pending regular-member count. Supports `limit`/`offset`/`q`/`status`/`sort`. A missing session returns `401`; other active users receive `403`.
+- `POST /api/invitations/lookup` accepts `{"code":"…"}` without a session and returns `200 {"email":"…"}` for a pending, unexpired workspace invitation. Missing codes return `400`. Invalid, revoked, expired or redeemed codes return `403`. The link signup page uses the response to prefill the read-only email field. Registration still checks the code and email together before activating the account.
+
+## Password recovery and updates
+
+| Method | Route | JSON request | Success |
+| --- | --- | --- | --- |
+| POST | `/api/password/reset` | `{"email":"user@example.com","code":"…","new_password":"…"}` | `204 No Content`. Revokes all sessions for the account. |
+| POST | `/api/me/password` | `{"current_password":"…","new_password":"…"}` | `204 No Content`. Requires an active session. Retains that session and revokes the others. |
+
+A reset accepts the original redeemed workspace invitation once before its original expiry, or a one-time operator recovery code. The code is bound to the account email. Bootstrap codes authorize signup only. Successful password changes and resets invalidate outstanding recovery codes.
+
+Both endpoints return `400 invalid_request` for invalid input. A reset returns `403 invalid_recovery_code` for a code that cannot be redeemed for the supplied email. A profile update returns `401 unauthorized` without a valid session and `403 invalid_credentials` for an incorrect current password. New passwords follow the existing 8–72 byte policy.

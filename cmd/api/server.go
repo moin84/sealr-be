@@ -51,6 +51,9 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("build application: %w", err)
 	}
+	if err := application.Secrets.VerifyEncryptionKey(ctx); err != nil {
+		return fmt.Errorf("verify secret encryption key: %w", err)
+	}
 	if err := ensureSuperUser(ctx, cfg, application, logger); err != nil {
 		return err
 	}
@@ -61,7 +64,7 @@ func run() error {
 func newServer(cfg config.Config, application *app.Application, logger *slog.Logger) *http.Server {
 	return &http.Server{
 		Addr:              cfg.Addr,
-		Handler:           httpapi.NewRouter(application.Auth, application.Signup, application.Invite, application.Project, application, cfg, logger),
+		Handler:           httpapi.NewRouter(application.Auth, application.Passwords, application.Signup, application.Invite, application.Workspace, application.Project, application.Secrets, application, cfg, logger),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,

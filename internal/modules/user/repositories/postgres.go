@@ -3,6 +3,8 @@ package postgres
 import (
 	"context"
 	"errors"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -114,18 +116,19 @@ func (r *UserRepository) FindByCodeHash(ctx context.Context, codeHash string) (u
 	return found, nil
 }
 
-// ActivatePending moves a pending invitation/bootstrap row to an active
+// ActivatePending moves a pending workspace invitation to an active
 // account with the supplied credentials and marks its code as used.
-func (r *UserRepository) ActivatePending(ctx context.Context, id uuid.UUID, email, name, passwordHash string, role string, codeUsedAt time.Time) (user.User, error) {
+func (r *UserRepository) ActivatePending(ctx context.Context, id uuid.UUID, email, name, passwordHash, codeHash string, codeUsedAt time.Time) (user.User, error) {
 	const query = `
 		UPDATE users
-		SET email = $2, name = $3, password = $4, status = 'active', role = $5,
+		SET name = $3, password = $4, status = 'active',
 			code_used_at = $6, updated_at = NOW()
-		WHERE id = $1 AND status = 'pending' AND role = 'user'
+		WHERE id = $1 AND email = $2 AND status = 'pending' AND role = 'user'
+		  AND code = $5 AND code_used_at IS NULL AND code_expires_at > clock_timestamp()
 		RETURNING ` + userColumns
 
 	var activated user.User
-	err := r.pool.QueryRow(ctx, query, id, email, name, passwordHash, role, codeUsedAt).
+	err := r.pool.QueryRow(ctx, query, id, email, name, passwordHash, codeHash, codeUsedAt).
 		Scan(&activated.ID, &activated.Email, &activated.Name, &activated.PasswordHash, &activated.Code,
 			&activated.Status, &activated.Role, &activated.CodeExpiresAt, &activated.CodeUsedAt,
 			&activated.CreatedAt, &activated.UpdatedAt)
@@ -163,4 +166,139 @@ func (r *UserRepository) UpdatePendingInvitation(ctx context.Context, id uuid.UU
 		return user.User{}, err
 	}
 	return updated, nil
+}
+
+func (r *UserRepository) ListWorkspaceMembers(ctx context.Context) ([]user.WorkspaceMember, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT id, name, email, role, status FROM users
+		WHERE NOT (status = 'pending' AND email LIKE 'superuser+%@sealr.invalid' AND code_expires_at IS NULL)
+		ORDER BY created_at, id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	members := []user.WorkspaceMember{}
+	for rows.Next() {
+		var member user.WorkspaceMember
+		if err := rows.Scan(&member.ID, &member.Name, &member.Email, &member.Role, &member.Status); err != nil {
+			return nil, err
+		}
+		members = append(members, member)
+	}
+	return members, rows.Err()
+}
+
+// ListWorkspaceMembersPage returns one page of regular members plus the super
+// admin, with a total count for the regular members.
+func (r *UserRepository) ListWorkspaceMembersPage(ctx context.Context, input user.WorkspaceListInput) (user.WorkspacePage, error) {
+	limit := input.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	offset := input.Offset
+	if offset < 0 {
+		offset = 0
+	}
+
+	args := make([]any, 0, 6)
+	where := []string{
+		"role <> 'super_admin'",
+		"NOT (status = 'pending' AND email LIKE 'superuser+%@sealr.invalid' AND code_expires_at IS NULL)",
+	}
+	if input.Query != "" {
+		pattern := "%" + input.Query + "%"
+		args = append(args, pattern, pattern)
+		where = append(where, "(name ILIKE $"+strconv.Itoa(len(args)-1)+" OR email ILIKE $"+strconv.Itoa(len(args))+")")
+	}
+	switch input.Status {
+	case "active":
+		where = append(where, "status = 'active'")
+	case "pending":
+		where = append(where, "status = 'pending'")
+	}
+	whereSQL := "WHERE " + strings.Join(where, " AND ")
+
+	var total int
+	if err := r.pool.QueryRow(ctx, "SELECT COUNT(*) FROM users "+whereSQL, args...).Scan(&total); err != nil {
+		return user.WorkspacePage{}, err
+	}
+
+	baseWhere := "role <> 'super_admin' AND NOT (status = 'pending' AND email LIKE 'superuser+%@sealr.invalid' AND code_expires_at IS NULL)"
+	var overallTotal, pendingCount int
+	if err := r.pool.QueryRow(ctx, "SELECT COUNT(*) FROM users WHERE "+baseWhere).Scan(&overallTotal); err != nil {
+		return user.WorkspacePage{}, err
+	}
+	if err := r.pool.QueryRow(ctx, "SELECT COUNT(*) FROM users WHERE "+baseWhere+" AND status = 'pending'").Scan(&pendingCount); err != nil {
+		return user.WorkspacePage{}, err
+	}
+
+	order := "created_at, id"
+	switch input.Sort {
+	case "name-asc":
+		order = "lower(name) ASC, id ASC"
+	case "name-desc":
+		order = "lower(name) DESC, id DESC"
+	}
+
+	pageArgs := append(append([]any{}, args...), limit, offset)
+	limitIndex := len(args) + 1
+	offsetIndex := len(args) + 2
+	rows, err := r.pool.Query(ctx,
+		"SELECT id, name, email, role, status FROM users "+whereSQL+
+			" ORDER BY "+order+" LIMIT $"+strconv.Itoa(limitIndex)+" OFFSET $"+strconv.Itoa(offsetIndex),
+		pageArgs...)
+	if err != nil {
+		return user.WorkspacePage{}, err
+	}
+	defer rows.Close()
+
+	items := make([]user.WorkspaceMember, 0, limit)
+	for rows.Next() {
+		var member user.WorkspaceMember
+		if err := rows.Scan(&member.ID, &member.Name, &member.Email, &member.Role, &member.Status); err != nil {
+			return user.WorkspacePage{}, err
+		}
+		items = append(items, member)
+	}
+	if err := rows.Err(); err != nil {
+		return user.WorkspacePage{}, err
+	}
+
+	var superAdmin *user.WorkspaceMember
+	var (
+		superAdminID     uuid.UUID
+		superAdminName   string
+		superAdminEmail  string
+		superAdminRole   string
+		superAdminStatus string
+	)
+	err = r.pool.QueryRow(ctx, `
+		SELECT id, name, email, role, status FROM users
+		WHERE role = 'super_admin' AND status = 'active'
+		  AND NOT (status = 'pending' AND email LIKE 'superuser+%@sealr.invalid' AND code_expires_at IS NULL)
+		ORDER BY created_at, id LIMIT 1`).
+		Scan(&superAdminID, &superAdminName, &superAdminEmail, &superAdminRole, &superAdminStatus)
+	if err == nil {
+		superAdmin = &user.WorkspaceMember{
+			ID: superAdminID, Name: superAdminName, Email: superAdminEmail,
+			Role: superAdminRole, Status: superAdminStatus,
+		}
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return user.WorkspacePage{}, err
+	}
+
+	return user.WorkspacePage{
+		Items:        items,
+		Total:        total,
+		OverallTotal: overallTotal,
+		PendingCount: pendingCount,
+		Limit:        limit,
+		Offset:       offset,
+		HasMore:      offset+len(items) < total,
+		SuperAdmin:   superAdmin,
+	}, nil
 }

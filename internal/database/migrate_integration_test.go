@@ -6,6 +6,9 @@ import (
 	"log/slog"
 	"os"
 	"testing"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 // TestMigrateIsIdempotent verifies the migration ledger against a real
@@ -57,5 +60,73 @@ func TestMigrateIsIdempotent(t *testing.T) {
 	}
 	if after != before {
 		t.Fatalf("ledger changed on re-run: %d -> %d rows; only pending migrations should run", before, after)
+	}
+}
+
+func TestWorkspaceMigrationPreservesLegacyData(t *testing.T) {
+	dsn := os.Getenv("DATABASE_URL")
+	if testing.Short() || os.Getenv("SEALR_RUN_INTEGRATION") != "1" || dsn == "" {
+		t.Skip("requires integration PostgreSQL")
+	}
+	ctx := context.Background()
+	pool, err := Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+
+	schema := pgx.Identifier{"sealr_upgrade_" + uuid.NewString()}.Sanitize()
+	exec := func(sql string) {
+		t.Helper()
+		if _, err := tx.Exec(ctx, sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec("CREATE SCHEMA " + schema)
+	exec("SET LOCAL search_path = " + schema)
+	migrations, err := loadMigrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const version = "20261228140000_workspace_invitations.sql"
+	var upgrade string
+	for _, item := range migrations {
+		if item.version == version {
+			upgrade = item.sql
+			break
+		}
+		exec(item.sql)
+	}
+	if upgrade == "" {
+		t.Fatal("workspace invitation migration was not embedded")
+	}
+
+	exec(`
+		INSERT INTO users (email, name, password, code)
+		VALUES ('joined@example.com', 'Joined Member', 'fixture', repeat('a', 64));
+		INSERT INTO projects (name, slug) VALUES ('Existing project', 'existing-project');
+		INSERT INTO project_members (project_id, user_id, role, can_add)
+		SELECT p.id, u.id, 'member', true FROM projects p CROSS JOIN users u;
+		INSERT INTO project_invitations (project_id, email, role, code, code_expires_at)
+		SELECT id, 'invited@example.com', 'member', repeat('b', 64), now() + interval '1 day'
+		FROM projects;
+	`)
+	exec(upgrade)
+
+	var joinedPreserved, invitationArchived, oldTableGone bool
+	err = tx.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM project_members WHERE role = 'member' AND can_add),
+		       EXISTS (SELECT 1 FROM legacy_project_invitations WHERE email = 'invited@example.com'),
+		       to_regclass('project_invitations') IS NULL
+	`).Scan(&joinedPreserved, &invitationArchived, &oldTableGone)
+	if err != nil || !joinedPreserved || !invitationArchived || !oldTableGone {
+		t.Fatalf("unexpected upgrade state (membership %t, archive %t, retired %t): %v",
+			joinedPreserved, invitationArchived, oldTableGone, err)
 	}
 }

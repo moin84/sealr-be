@@ -3,7 +3,8 @@ package postgres
 import (
 	"context"
 	"errors"
-	"time"
+	"strconv"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -13,306 +14,183 @@ import (
 	"sealr/internal/modules/project"
 )
 
-// AccessRepository stores project memberships and project-scoped invitation
-// codes. It is separate from the project CRUD repository so the project table
-// and its access rules stay cohesive while adapters remain swappable.
+// AccessRepository stores project assignments and looks up active memberships.
 type AccessRepository struct {
 	pool *pgxpool.Pool
 }
 
-// NewAccessRepository builds an access repository from a connection pool.
 func NewAccessRepository(pool *pgxpool.Pool) *AccessRepository {
 	return &AccessRepository{pool: pool}
 }
 
-type membershipRow struct {
-	ID        uuid.UUID
-	ProjectID uuid.UUID
-	UserID    uuid.UUID
-	Role      string
-	CanView   bool
-	CanUpdate bool
-	CanAdd    bool
-	CanDelete bool
-	CreatedAt time.Time
-	UpdatedAt time.Time
-}
-
-func (r membershipRow) membership() project.Membership {
-	return project.Membership{
-		ID:          r.ID,
-		ProjectID:   r.ProjectID,
-		UserID:      r.UserID,
-		Role:        project.Role(r.Role),
-		Permissions: project.Permissions{View: r.CanView, Update: r.CanUpdate, Add: r.CanAdd, Delete: r.CanDelete},
-		CreatedAt:   r.CreatedAt,
-		UpdatedAt:   r.UpdatedAt,
+func (r *AccessRepository) Assign(ctx context.Context, input project.Assignment) (project.Membership, error) {
+	var role string
+	err := r.pool.QueryRow(ctx, `SELECT role FROM users WHERE email = $1`, input.Email).Scan(&role)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return project.Membership{}, project.ErrAccountUnavailable
 	}
-}
-
-type membershipUserRow struct {
-	InvitationExpiresAt *time.Time
-	ID                  uuid.UUID
-	ProjectID           uuid.UUID
-	UserID              uuid.UUID
-	Email               string
-	Name                string
-	Role                string
-	CanView             bool
-	CanUpdate           bool
-	CanAdd              bool
-	CanDelete           bool
-	CreatedAt           time.Time
-	UpdatedAt           time.Time
-}
-
-func (r membershipUserRow) membership() project.Membership {
-	return project.Membership{
-		ID:                  r.ID,
-		ProjectID:           r.ProjectID,
-		UserID:              r.UserID,
-		UserEmail:           r.Email,
-		InvitationExpiresAt: r.InvitationExpiresAt,
-		UserName:            r.Name,
-		Role:                project.Role(r.Role),
-		Permissions:         project.Permissions{View: r.CanView, Update: r.CanUpdate, Add: r.CanAdd, Delete: r.CanDelete},
-		CreatedAt:           r.CreatedAt,
-		UpdatedAt:           r.UpdatedAt,
-	}
-}
-
-const membershipColumns = `id, project_id, user_id, role, can_view, can_update, can_add, can_delete, created_at, updated_at`
-
-// Create adds a membership. A duplicate (project, user) pair returns
-// project.ErrAlreadyMember.
-func (r *AccessRepository) Create(ctx context.Context, input project.Membership) (project.Membership, error) {
-	const query = `
-		INSERT INTO project_members (project_id, user_id, role, can_view, can_update, can_add, can_delete)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
-		RETURNING ` + membershipColumns
-
-	var row membershipRow
-	err := r.pool.QueryRow(ctx, query,
-		input.ProjectID, input.UserID, string(input.Role),
-		input.Permissions.View, input.Permissions.Update, input.Permissions.Add, input.Permissions.Delete,
-	).Scan(&row.ID, &row.ProjectID, &row.UserID, &row.Role,
-		&row.CanView, &row.CanUpdate, &row.CanAdd, &row.CanDelete,
-		&row.CreatedAt, &row.UpdatedAt)
 	if err != nil {
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "project_members_unique" {
-			return project.Membership{}, project.ErrAlreadyMember
-		}
-		if errors.As(err, &pgErr) && pgErr.Code == "23503" {
-			return project.Membership{}, project.ErrProjectNotFound
-		}
 		return project.Membership{}, err
 	}
-	return row.membership(), nil
+	if role == "super_admin" {
+		return project.Membership{}, project.ErrSuperAdminCannotBeAssigned
+	}
+
+	const query = `
+		WITH target AS (
+			SELECT id, email, name, status, code_expires_at
+			FROM users
+			WHERE email = $2 AND role = 'user'
+			  AND (status = 'active' OR (status = 'pending' AND code_expires_at IS NOT NULL AND code_used_at IS NULL))
+			FOR SHARE
+		), assigned AS (
+			INSERT INTO project_members (project_id, user_id, role, can_view, can_update, can_add, can_delete)
+			SELECT $1, id, $3, $4, $5, $6, $7 FROM target
+			RETURNING *
+		)
+		SELECT m.id, m.project_id, m.user_id, t.email, t.name, t.status,
+		       m.role, m.can_view, m.can_update, m.can_add, m.can_delete,
+		       m.created_at, m.updated_at, CASE WHEN t.status = 'pending' THEN t.code_expires_at END
+		FROM assigned m JOIN target t ON t.id = m.user_id`
+
+	result, err := scanMembership(r.pool.QueryRow(ctx, query,
+		input.ProjectID, input.Email, input.Role,
+		input.Permissions.View, input.Permissions.Update, input.Permissions.Add, input.Permissions.Delete))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return project.Membership{}, project.ErrAccountUnavailable
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch pgErr.ConstraintName {
+		case "project_members_unique":
+			return project.Membership{}, project.ErrAlreadyMember
+		case "project_members_project_id_fkey":
+			return project.Membership{}, project.ErrProjectNotFound
+		}
+	}
+	return result, err
 }
 
-// Get returns one membership or project.ErrMembershipNotFound.
 func (r *AccessRepository) Get(ctx context.Context, projectID, userID uuid.UUID) (project.Membership, error) {
 	const query = `
-		SELECT ` + membershipColumns + `
-		FROM project_members
-		WHERE project_id = $1 AND user_id = $2`
+		SELECT m.id, m.project_id, m.user_id, u.email, u.name, u.status,
+		       m.role, m.can_view, m.can_update, m.can_add, m.can_delete,
+		       m.created_at, m.updated_at, NULL::timestamptz
+		FROM project_members m
+		JOIN users u ON u.id = m.user_id
+		WHERE m.project_id = $1 AND m.user_id = $2 AND u.status = 'active'`
 
-	var row membershipRow
-	err := r.pool.QueryRow(ctx, query, projectID, userID).Scan(
-		&row.ID, &row.ProjectID, &row.UserID, &row.Role,
-		&row.CanView, &row.CanUpdate, &row.CanAdd, &row.CanDelete,
-		&row.CreatedAt, &row.UpdatedAt,
-	)
+	result, err := scanMembership(r.pool.QueryRow(ctx, query, projectID, userID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return project.Membership{}, project.ErrMembershipNotFound
 	}
-	if err != nil {
-		return project.Membership{}, err
-	}
-	return row.membership(), nil
+	return result, err
 }
 
-// List reads joined members and pending invitations in one snapshot, so
-// concurrent redemption cannot produce two entries for the same address.
-func (r *AccessRepository) List(ctx context.Context, projectID uuid.UUID) ([]project.Membership, error) {
+func (r *AccessRepository) List(ctx context.Context, projectID uuid.UUID, includePending bool) ([]project.Membership, error) {
 	const query = `
-		SELECT m.id, m.project_id, m.user_id, u.email, u.name,
+		SELECT m.id, m.project_id, m.user_id, u.email, u.name, u.status,
 		       m.role, m.can_view, m.can_update, m.can_add, m.can_delete,
-		       m.created_at, m.updated_at, NULL::timestamptz AS invitation_expires_at
+		       m.created_at, m.updated_at, CASE WHEN u.status = 'pending' THEN u.code_expires_at END
 		FROM project_members m
 		JOIN users u ON u.id = m.user_id
-		WHERE m.project_id = $1
-		UNION ALL
-		SELECT i.id, i.project_id, '00000000-0000-0000-0000-000000000000'::uuid, i.email, '',
-		       i.role, i.can_view, i.can_update, i.can_add, i.can_delete,
-		       i.created_at, i.updated_at, i.code_expires_at
-		FROM project_invitations i
-		WHERE i.project_id = $1 AND i.used_at IS NULL AND i.code_expires_at > NOW()
-		  AND NOT EXISTS (
-		      SELECT 1 FROM project_members m
-		      JOIN users u ON u.id = m.user_id
-		      WHERE m.project_id = i.project_id AND u.email = i.email
-		  )
-		ORDER BY created_at, id`
+		WHERE m.project_id = $1 AND u.role = 'user'
+		  AND (u.status = 'active' OR ($2 AND u.status = 'pending'))
+		ORDER BY m.created_at, m.id`
 
-	rows, err := r.pool.Query(ctx, query, projectID)
+	rows, err := r.pool.Query(ctx, query, projectID, includePending)
 	if err != nil {
 		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (project.Membership, error) {
+		return scanMembership(row)
+	})
+}
+
+// ListPage returns one page of the roster, filtered and ordered by the input,
+// with a total count. Pending rows are included only when includePending is set.
+func (r *AccessRepository) ListPage(ctx context.Context, projectID uuid.UUID, includePending bool, input project.ListInput) ([]project.Membership, int, error) {
+	limit := input.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	offset := input.Offset
+	if offset < 0 {
+		offset = 0
+	}
+
+	args := []any{projectID}
+	where := []string{"m.project_id = $1", "u.role = 'user'"}
+	if includePending {
+		where = append(where, "(u.status = 'active' OR u.status = 'pending')")
+	} else {
+		where = append(where, "u.status = 'active'")
+	}
+	if input.Query != "" {
+		pattern := "%" + input.Query + "%"
+		args = append(args, pattern, pattern)
+		where = append(where, "(u.email ILIKE $"+strconv.Itoa(len(args)-1)+" OR u.name ILIKE $"+strconv.Itoa(len(args))+")")
+	}
+	if input.Role != "" {
+		args = append(args, input.Role)
+		where = append(where, "m.role = $"+strconv.Itoa(len(args)))
+	}
+	switch input.Status {
+	case "joined":
+		where = append(where, "u.status = 'active'")
+	case "invited":
+		where = append(where, "u.status = 'pending'")
+	}
+
+	whereSQL := "WHERE " + strings.Join(where, " AND ")
+	var total int
+	if err := r.pool.QueryRow(ctx, "SELECT COUNT(*) FROM project_members m JOIN users u ON u.id = m.user_id "+whereSQL, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+
+	order := "m.created_at, m.id"
+	switch input.Sort {
+	case "name-asc":
+		order = "lower(u.name) ASC, u.id ASC"
+	case "name-desc":
+		order = "lower(u.name) DESC, u.id DESC"
+	}
+
+	pageArgs := append(append([]any{}, args...), limit, offset)
+	limitIndex := len(args) + 1
+	offsetIndex := len(args) + 2
+	query := "SELECT m.id, m.project_id, m.user_id, u.email, u.name, u.status, " +
+		"m.role, m.can_view, m.can_update, m.can_add, m.can_delete, " +
+		"m.created_at, m.updated_at, CASE WHEN u.status = 'pending' THEN u.code_expires_at END " +
+		"FROM project_members m JOIN users u ON u.id = m.user_id " +
+		"WHERE " + strings.Join(where, " AND ") + " " +
+		"ORDER BY " + order + " LIMIT $" + strconv.Itoa(limitIndex) +
+		" OFFSET $" + strconv.Itoa(offsetIndex)
+
+	rows, err := r.pool.Query(ctx, query, pageArgs...)
+	if err != nil {
+		return nil, 0, err
 	}
 	defer rows.Close()
 
-	memberships := make([]project.Membership, 0)
+	items := make([]project.Membership, 0, limit)
 	for rows.Next() {
-		var row membershipUserRow
-		if err := rows.Scan(&row.ID, &row.ProjectID, &row.UserID, &row.Email, &row.Name, &row.Role,
-			&row.CanView, &row.CanUpdate, &row.CanAdd, &row.CanDelete,
-			&row.CreatedAt, &row.UpdatedAt, &row.InvitationExpiresAt); err != nil {
-			return nil, err
+		item, err := scanMembership(rows)
+		if err != nil {
+			return nil, 0, err
 		}
-		memberships = append(memberships, row.membership())
+		items = append(items, item)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return memberships, nil
+	return items, total, rows.Err()
 }
 
-type invitationRow struct {
-	ID            uuid.UUID
-	ProjectID     uuid.UUID
-	Email         string
-	Role          string
-	CanView       bool
-	CanUpdate     bool
-	CanAdd        bool
-	CanDelete     bool
-	Code          string
-	CodeExpiresAt time.Time
-	UsedAt        *time.Time
-	CreatedAt     time.Time
-	UpdatedAt     time.Time
-}
-
-func (r invitationRow) invitation() project.ProjectInvitation {
-	return project.ProjectInvitation{
-		ID:            r.ID,
-		ProjectID:     r.ProjectID,
-		Email:         r.Email,
-		Role:          project.Role(r.Role),
-		Permissions:   project.Permissions{View: r.CanView, Update: r.CanUpdate, Add: r.CanAdd, Delete: r.CanDelete},
-		CodeHash:      r.Code,
-		CodeExpiresAt: r.CodeExpiresAt,
-		UsedAt:        r.UsedAt,
-		CreatedAt:     r.CreatedAt,
-		UpdatedAt:     r.UpdatedAt,
-	}
-}
-
-// CreateOrUpdate inserts a pending invitation or renews the pending invitation
-// for the same project/email with a new code/expiry and settings.
-func (r *AccessRepository) CreateOrUpdate(ctx context.Context, invitation project.ProjectInvitation) (project.ProjectInvitation, error) {
-	const query = `
-		INSERT INTO project_invitations
-			(project_id, email, role, can_view, can_update, can_add, can_delete, code, code_expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-		ON CONFLICT (project_id, email) WHERE used_at IS NULL DO UPDATE
-		SET code = EXCLUDED.code,
-		    role = EXCLUDED.role,
-		    can_view = EXCLUDED.can_view,
-		    can_update = EXCLUDED.can_update,
-		    can_add = EXCLUDED.can_add,
-		    can_delete = EXCLUDED.can_delete,
-		    code_expires_at = EXCLUDED.code_expires_at,
-		    updated_at = NOW()
-		RETURNING id, project_id, email, role, can_view, can_update, can_add, can_delete,
-		          code, code_expires_at, used_at, created_at, updated_at`
-
-	var row invitationRow
-	err := r.pool.QueryRow(ctx, query,
-		invitation.ProjectID, invitation.Email, string(invitation.Role),
-		invitation.Permissions.View, invitation.Permissions.Update, invitation.Permissions.Add, invitation.Permissions.Delete,
-		invitation.CodeHash, invitation.CodeExpiresAt,
-	).Scan(&row.ID, &row.ProjectID, &row.Email, &row.Role,
-		&row.CanView, &row.CanUpdate, &row.CanAdd, &row.CanDelete,
-		&row.Code, &row.CodeExpiresAt, &row.UsedAt, &row.CreatedAt, &row.UpdatedAt)
-	if err != nil {
-		return project.ProjectInvitation{}, err
-	}
-	return row.invitation(), nil
-}
-
-// FindByCodeHash returns the invitation with the given SHA-256 code hash or
-// project.ErrInvitationNotFound.
-func (r *AccessRepository) FindByCodeHash(ctx context.Context, codeHash string) (project.ProjectInvitation, error) {
-	const query = `
-		SELECT id, project_id, email, role, can_view, can_update, can_add, can_delete,
-		       code, code_expires_at, used_at, created_at, updated_at
-		FROM project_invitations
-		WHERE code = $1`
-
-	var row invitationRow
-	err := r.pool.QueryRow(ctx, query, codeHash).Scan(
-		&row.ID, &row.ProjectID, &row.Email, &row.Role,
-		&row.CanView, &row.CanUpdate, &row.CanAdd, &row.CanDelete,
-		&row.Code, &row.CodeExpiresAt, &row.UsedAt, &row.CreatedAt, &row.UpdatedAt,
-	)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return project.ProjectInvitation{}, project.ErrInvitationNotFound
-	}
-	if err != nil {
-		return project.ProjectInvitation{}, err
-	}
-	return row.invitation(), nil
-}
-
-// Redeem atomically marks the invitation used and inserts the membership. A
-// used invitation or duplicate membership rolls back and returns the sentinel
-// error so the caller can map it to the HTTP response.
-func (r *AccessRepository) Redeem(ctx context.Context, invitationID uuid.UUID, membership project.Membership) (project.Membership, error) {
-	tx, err := r.pool.Begin(ctx)
-	if err != nil {
-		return project.Membership{}, err
-	}
-	defer tx.Rollback(ctx)
-
-	const markUsed = `
-		UPDATE project_invitations
-		SET used_at = NOW(), updated_at = NOW()
-		WHERE id = $1 AND used_at IS NULL
-		RETURNING id`
-	var invited uuid.UUID
-	if err := tx.QueryRow(ctx, markUsed, invitationID).Scan(&invited); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return project.Membership{}, project.ErrInvitationNotFound
-		}
-		return project.Membership{}, err
-	}
-
-	const insert = `
-		INSERT INTO project_members (project_id, user_id, role, can_view, can_update, can_add, can_delete)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
-		ON CONFLICT (project_id, user_id) DO NOTHING
-		RETURNING ` + membershipColumns
-	var row membershipRow
-	err = tx.QueryRow(ctx, insert,
-		membership.ProjectID, membership.UserID, string(membership.Role),
-		membership.Permissions.View, membership.Permissions.Update, membership.Permissions.Add, membership.Permissions.Delete,
-	).Scan(&row.ID, &row.ProjectID, &row.UserID, &row.Role,
-		&row.CanView, &row.CanUpdate, &row.CanAdd, &row.CanDelete,
-		&row.CreatedAt, &row.UpdatedAt)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return project.Membership{}, project.ErrAlreadyMember
-	}
-	if err != nil {
-		return project.Membership{}, err
-	}
-
-	created := row.membership()
-	created.Role = membership.Role
-	created.Permissions = membership.Permissions
-	if err := tx.Commit(ctx); err != nil {
-		return project.Membership{}, err
-	}
-	return created, nil
+func scanMembership(row pgx.Row) (project.Membership, error) {
+	var m project.Membership
+	err := row.Scan(&m.ID, &m.ProjectID, &m.UserID, &m.UserEmail, &m.UserName, &m.UserStatus,
+		&m.Role, &m.Permissions.View, &m.Permissions.Update, &m.Permissions.Add, &m.Permissions.Delete,
+		&m.CreatedAt, &m.UpdatedAt, &m.InvitationExpiresAt)
+	return m, err
 }

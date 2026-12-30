@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -10,6 +12,8 @@ import (
 
 	"sealr/internal/config"
 	"sealr/internal/logging"
+	"sealr/internal/modules/auth"
+	"sealr/internal/modules/user"
 	"sealr/internal/redact"
 	"sealr/internal/storage"
 )
@@ -131,6 +135,7 @@ func runConfig() error {
 	fmt.Printf("log_format: %s\n", cfg.LogFormat)
 	fmt.Printf("shutdown_timeout: %s\n", cfg.ShutdownTimeout)
 	fmt.Printf("super_user_code_set: %t\n", cfg.SuperUserCode != "")
+	fmt.Printf("secret_encryption_key_set: %t\n", len(cfg.SecretEncryptionKey) != 0)
 	fmt.Printf("frontend_url: %s\n", cfg.FrontendURL)
 	fmt.Printf("invitation_ttl: %s\n", cfg.InvitationTTL)
 	return nil
@@ -173,4 +178,38 @@ func printSchema(report storage.SchemaReport) {
 		fmt.Fprintf(writer, "%s\t%s\t%s\n", index.Table, index.Name, index.Definition)
 	}
 	_ = writer.Flush()
+}
+
+func runPasswordRecoveryCode(args []string) error {
+	fs := flag.NewFlagSet("password-recovery-code", flag.ContinueOnError)
+	email := fs.String("email", "", "email of the active account")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if user.ValidateEmail(*email) != nil || fs.NArg() != 0 {
+		return errors.New("usage: api password-recovery-code --email <account-email>")
+	}
+	cfg, err := config.LoadForCLI()
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	logger := logging.New(cfg.LogLevel, cfg.LogFormat)
+	bundle, err := openStorage(ctx, cfg, logger)
+	if err != nil {
+		return err
+	}
+	defer bundle.Close()
+	if err := bundle.Verify(ctx); err != nil {
+		return err
+	}
+	service := auth.NewPasswordService(bundle.Users, bundle.Passwords, auth.NewBcryptHasher(cfg.BcryptCost))
+	result, err := service.IssueRecoveryCode(ctx, *email)
+	if errors.Is(err, user.ErrUserNotFound) || errors.Is(err, auth.ErrInvalidCredentials) {
+		return errors.New("an active account is required")
+	}
+	if err != nil {
+		return errors.New("could not issue a recovery code")
+	}
+	return json.NewEncoder(os.Stdout).Encode(result)
 }

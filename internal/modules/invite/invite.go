@@ -71,7 +71,7 @@ func (s *Service) Create(ctx context.Context, email string, expiresAt time.Time)
 			updated, err := s.users.UpdatePendingInvitation(ctx, existing.ID, hash, expiresAt)
 			if err != nil {
 				if errors.Is(err, user.ErrUserNotFound) {
-					return Created{}, ErrInvalidCode
+					return Created{}, user.ErrEmailExists
 				}
 				return Created{}, err
 			}
@@ -114,18 +114,10 @@ func (s *Service) Redeem(ctx context.Context, code, email, name, password string
 		return user.User{}, err
 	}
 
-	account, err := s.users.FindByCodeHash(ctx, hashCode(code))
+	codeHash := hashCode(code)
+	account, err := s.findPendingByHash(ctx, codeHash)
 	if err != nil {
-		if errors.Is(err, user.ErrUserNotFound) {
-			return user.User{}, ErrInvalidCode
-		}
 		return user.User{}, err
-	}
-	if account.Status != user.StatusPending || account.Role != user.RoleUser || account.CodeUsedAt != nil {
-		return user.User{}, ErrInvalidCode
-	}
-	if account.CodeExpiresAt != nil && account.CodeExpiresAt.Before(time.Now()) {
-		return user.User{}, ErrInvalidCode
 	}
 	if account.Email != email {
 		return user.User{}, ErrInvalidCode
@@ -135,7 +127,7 @@ func (s *Service) Redeem(ctx context.Context, code, email, name, password string
 	if err != nil {
 		return user.User{}, err
 	}
-	activated, err := s.users.ActivatePending(ctx, account.ID, email, name, passwordHash, user.RoleUser, time.Now().UTC())
+	activated, err := s.users.ActivatePending(ctx, account.ID, email, name, passwordHash, codeHash, time.Now().UTC())
 	if err != nil {
 		if errors.Is(err, user.ErrUserNotFound) || errors.Is(err, user.ErrEmailExists) {
 			return user.User{}, ErrInvalidCode
@@ -143,6 +135,36 @@ func (s *Service) Redeem(ctx context.Context, code, email, name, password string
 		return user.User{}, err
 	}
 	return activated, nil
+}
+
+// LookupEmail returns the email bound to a pending workspace invitation.
+func (s *Service) LookupEmail(ctx context.Context, code string) (string, error) {
+	code = strings.TrimSpace(code)
+	if len(code) != base64.RawURLEncoding.EncodedLen(32) {
+		return "", ErrInvalidCode
+	}
+	account, err := s.findPendingByHash(ctx, hashCode(code))
+	if err != nil {
+		return "", err
+	}
+	return account.Email, nil
+}
+
+func (s *Service) findPendingByHash(ctx context.Context, codeHash string) (user.User, error) {
+	account, err := s.users.FindByCodeHash(ctx, codeHash)
+	if err != nil {
+		if errors.Is(err, user.ErrUserNotFound) {
+			return user.User{}, ErrInvalidCode
+		}
+		return user.User{}, err
+	}
+	if account.Status != user.StatusPending || account.Role != user.RoleUser || account.CodeUsedAt != nil {
+		return user.User{}, ErrInvalidCode
+	}
+	if account.CodeExpiresAt == nil || !account.CodeExpiresAt.After(time.Now()) {
+		return user.User{}, ErrInvalidCode
+	}
+	return account, nil
 }
 
 func (s *Service) created(email, code string, expiresAt time.Time) Created {

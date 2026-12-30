@@ -34,10 +34,10 @@ func loadSchema(ctx context.Context, pool *pgxpool.Pool) (SchemaReport, error) {
 	}
 
 	rows, err := pool.Query(ctx, `
-		SELECT table_name, column_name, data_type, is_nullable = 'yes', COALESCE(column_default, '(none)')
+		SELECT table_name, column_name, data_type, is_nullable = 'YES', COALESCE(column_default, '(none)')
 		FROM information_schema.columns
 		WHERE table_schema = 'public'
-		  AND table_name IN ('users', 'sessions', 'projects', 'project_members', 'project_invitations', 'schema_migrations')
+		  AND table_name IN ('users', 'sessions', 'password_recovery_codes', 'projects', 'project_members', 'project_environments', 'project_environment_members', 'project_secrets', 'project_secret_history', 'secret_encryption_check', 'schema_migrations')
 		ORDER BY table_name, ordinal_position`)
 	if err != nil {
 		return SchemaReport{}, fmt.Errorf("query columns: %w", err)
@@ -60,7 +60,7 @@ func loadSchema(ctx context.Context, pool *pgxpool.Pool) (SchemaReport, error) {
 		SELECT tablename, indexname, indexdef
 		FROM pg_indexes
 		WHERE schemaname = 'public'
-		  AND tablename IN ('users', 'sessions', 'projects', 'project_members', 'project_invitations', 'schema_migrations')
+		  AND tablename IN ('users', 'sessions', 'password_recovery_codes', 'projects', 'project_members', 'project_environments', 'project_environment_members', 'project_secrets', 'project_secret_history', 'secret_encryption_check', 'schema_migrations')
 		ORDER BY tablename, indexname`)
 	if err != nil {
 		return SchemaReport{}, fmt.Errorf("query indexes: %w", err)

@@ -148,3 +148,38 @@ func TestAllowedOriginsRejectsEmptyList(t *testing.T) {
 		t.Fatalf("Load error = %v, want ALLOWED_ORIGINS error", err)
 	}
 }
+
+func TestSecretEncryptionKeyConfiguration(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://example")
+	t.Setenv("SECRET_ENCRYPTION_KEY", "")
+	t.Setenv("SECRET_ENCRYPTION_KEY_FILE", "")
+	cfg, err := Load()
+	if err != nil || len(cfg.SecretEncryptionKey) != 0 {
+		t.Fatalf("expected an optional encryption key, got error %v", err)
+	}
+
+	const testKey = "Zml4dHVyZSBrZXkgZm9yIGNvbmZpZyB0ZXN0IG9ubHk="
+	path := t.TempDir() + "/key"
+	if err := os.WriteFile(path, []byte(testKey+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SECRET_ENCRYPTION_KEY_FILE", path)
+	cfg, err = Load()
+	if err != nil || len(cfg.SecretEncryptionKey) != 32 {
+		t.Fatalf("expected a valid key from the file, got error %v", err)
+	}
+
+	t.Setenv("SECRET_ENCRYPTION_KEY", "invalid-test-key")
+	if _, err := Load(); err == nil || strings.Contains(err.Error(), "invalid-test-key") {
+		t.Fatal("expected a redacted validation error for the environment key")
+	}
+	t.Setenv("SECRET_ENCRYPTION_KEY", testKey)
+	t.Setenv("SECRET_ENCRYPTION_KEY_FILE", path+".missing")
+	if _, err := Load(); err != nil {
+		t.Fatalf("valid environment key should take precedence: %v", err)
+	}
+	t.Setenv("SECRET_ENCRYPTION_KEY", "")
+	if _, err := Load(); err == nil || strings.Contains(err.Error(), path) {
+		t.Fatal("expected a redacted error for an unreadable key file")
+	}
+}
