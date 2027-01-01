@@ -571,8 +571,9 @@ func TestAssignProjectMember(t *testing.T) {
 	}
 
 	router = newProjectRouter(&fakeAuthService{user: testUser(t)}, fake, fakeReadiness{})
+	fake.assignmentErr = project.ErrForbidden
 	response = doRequest(router, http.MethodPost, path, body, headers)
-	if response.Code != http.StatusForbidden || fake.assignmentCalls != 2 {
+	if response.Code != http.StatusForbidden || fake.assignmentCalls != 3 {
 		t.Fatalf("non-super-admin assignment returned %d and call count %d", response.Code, fake.assignmentCalls)
 	}
 	for _, retired := range []string{"/api/projects/" + testProjectID.String() + "/invitations", "/api/project-invitations/redeem"} {

@@ -69,9 +69,9 @@ Projects are created and updated only by an active super-admin session. `GET /ap
 
 ### Project assignments
 
-Super admins assign pending or active workspace accounts through `POST /api/projects/{projectID}/members`. A workspace user can have different roles in multiple projects. Members always have View, and project admins receive all four project permissions.
+Super admins can assign either project role. Project admins can assign regular members to their own projects through `POST /api/projects/{projectID}/members`. A workspace user can have different roles in multiple projects. Members always have View, and project admins receive all four project permissions.
 
-A pending assignment becomes effective at signup when the account becomes active. Later assignments appear in an active user's project list on its next load. Super admins can see pending assignments in the project roster. Regular members see active members only. See the [assignment API](API.md#9-project-assignments).
+A pending assignment becomes effective at signup when the account becomes active. Later assignments appear in an active user's project list on its next load. Super admins and admins of the project can see pending assignments in the project roster. Regular members see active members only. See the [assignment API](API.md#9-project-assignments).
 
 ## Data model and code tracking
 

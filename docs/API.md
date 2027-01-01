@@ -574,7 +574,7 @@ A regular authenticated user can call `GET /api/projects` and sees only their me
 }
 ```
 
-A super admin can fetch any project. A regular user can fetch only projects they belong to; other regular users get `403 forbidden`, and an unknown id returns `404 not_found`. Errors: `401 unauthorized` without a valid session; `403 forbidden` for a non-member regular user; `404 not_found` for an unknown project; `500 internal_error` for unexpected failures.
+The project detail response includes my_role for joined project members. A super admin can fetch any project. A regular user can fetch only projects they belong to; other regular users get `403 forbidden`, and an unknown id returns `404 not_found`. Errors: `401 unauthorized` without a valid session; `403 forbidden` for a non-member regular user; `404 not_found` for an unknown project; `500 internal_error` for unexpected failures.
 
 Example:
 
@@ -586,7 +586,7 @@ curl -i -b member.txt "$BASE_URL/api/projects/<PROJECT_ID>"
 
 ### 9.1 `POST /api/projects/{projectID}/members`
 
-Requires an active super-admin session. Assign a pending or active workspace account to this project by email.
+Assigns a pending or active workspace account by email. An active super admin can assign either role. An active project admin can assign the member role in their own project.
 
 ```json
 {"email":"grace@example.com","role":"member","permissions":{"add":true}}
@@ -598,7 +598,7 @@ The response is `201 Created` with the roster entry below. A pending assignment 
 
 ### 9.2 `GET /api/projects/{projectID}/members`
 
-Returns a page `{items,total,limit,offset,has_more}`. Each entry includes `id`, `user_id`, `email`, `name`, `role`, `permissions`, `status`, `created_at`, and `updated_at`. Joined members have `status:"joined"`. Super admins also see pending assignments with `status:"invited"`, a null `user_id`, and an invitation expiry. Supports `limit`/`offset`/`q`/`role`/`status`/`sort`. Super admins are excluded from project rosters; project counts and regular member rosters include active assigned accounts.
+Returns a page `{items,total,limit,offset,has_more}`. Each entry includes `id`, `user_id`, `email`, `name`, `role`, `permissions`, `status`, `created_at`, and `updated_at`. Joined members have `status:"joined"`. Super admins and admins of the requested project also see pending assignments with `status:"invited"`, a null `user_id`, and an invitation expiry. Supports `limit`/`offset`/`q`/`role`/`status`/`sort`. Super admins are excluded from project rosters; project counts and regular member rosters include active assigned accounts.
 
 During upgrade, previously joined memberships and workspace invitation links carry over. Outstanding project-specific links are retired. Issue a workspace invitation and assign the intended projects for users who still need access.
 
@@ -678,7 +678,27 @@ All routes are relative to `/api/projects/{projectID}/environments`. Path IDs ar
 | `GET /{environmentID}/secret-history` | Project admin or member with an environment grant | `200` with `entries` in newest-first order, up to 20 at a time. Pass the returned `next_before` as the `before` cursor to read older changes. Use `secret_id` to filter by a secret UUID, including a deleted secret. |
 | `GET /{environmentID}/secret-history/{eventID}/values` | Project admin | `200` with `previous_value` and `current_value`. An absent snapshot is `null`. An empty secret value is an empty string. |
 
+Set `client_encrypted: true` when creating a protected environment. The mode appears in environment responses and is fixed at creation. In a protected environment, create and update accept `ciphertext` (base64) and `key_fingerprint` (base64, 32 bytes). Create still requires `key`. The first write requires a project admin and records the fingerprint. The API rejects later writes with a different fingerprint and rejects `value` or a key rename in a protected environment. Add permissions still apply to all writes.
+
+Read a protected value with `GET /{environmentID}/secrets/{secretID}?ciphertext=1`. The response includes `id`, `key`, `created_at`, and `ciphertext`. The API checks ordinary project and environment permissions and stores and returns the client ciphertext unchanged. Plaintext read and historical value routes return `409 encryption_mode` for protected environments. History metadata remains available. A wrong fingerprint or an initial write by a regular member returns `409 client_key_mismatch`. The CLI encrypts and decrypts locally and distributes environment keys in device-specific access packages.
+
 Each history entry has a string `id`, `secret_id`, `action` (`create`, `update`, or `delete`), `actor_id`, `actor_name`, `actor_email`, `changed_at`, `previous_key`, and `current_key`. An absent snapshot has a `null` key. A successful mutation and its history entry commit together. An update that leaves both the key and value identical produces no new event. Recording starts with this migration. Secrets already present acquire history from their first subsequent change.
+
+### Managed devices and signed changes
+
+Create a client-encrypted environment with `managed_keys: true` to require managed device delivery and signatures. The mode is fixed at creation. The web app selects it for new protected environments. The existing ciphertext GET route requires the manual mode. Managed clients submit a signed read instead.
+
+| Method and path | Access and behavior |
+| --- | --- |
+| `POST /api/projects/{projectID}/secret-devices` | Joined project member. Registers the session owner's public keys with a signed enrollment. The response includes the bound user ID. |
+| `GET /api/projects/{projectID}/secret-devices/{deviceID}` | Project admin. Reads an active device's public keys. |
+| `DELETE /api/projects/{projectID}/secret-devices/{deviceID}` | Device owner or project admin. Revokes the device for the project. |
+| `GET /{environmentID}/devices` | Project admin. Lists eligible devices, fingerprints, and approval status. |
+| `PUT /{environmentID}/device-packages` | Project admin. Publishes a signed grant and opaque, device-encrypted key package for an eligible device. |
+| `GET /{environmentID}/device-packages/{deviceID}` | Environment reader and active device owner. Downloads the signed key package. |
+| `POST /{environmentID}/secrets/{secretID}/ciphertext` | Environment reader with an approved device. Accepts an expiring, single-use signed read request and returns ciphertext with its signing proof. |
+
+Managed creates and updates include the device-signed `operation` in the existing JSON body. Managed deletes send the signed operation as their JSON body. The server rejects stale revisions and replayed operation IDs, and records each accepted signature in the same transaction as the change. History includes the device proof. Create and update proofs cover the ciphertext digest. Removing an environment grant deletes that member's packages for the environment.
 
 Secret keys are case-sensitive and unique within an environment. Use 1–128 ASCII letters, digits, or underscores, starting with a letter or underscore. Secret routes that take a body require `Content-Type: application/json` and return `415 unsupported_media_type` for other media types. They reject unknown fields, duplicate field names, and trailing JSON. Values must be JSON strings of at most 65,536 UTF-8 bytes. Empty strings and whitespace are preserved. Duplicate keys return `409 already_exists` and preserve the stored value. Secret creation, update, and list responses contain metadata only. All responses use `Cache-Control: no-store`.
 

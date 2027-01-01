@@ -61,6 +61,10 @@ func verifyPool(ctx context.Context, pool *pgxpool.Pool) error {
 			AND to_regclass('public.project_environment_members') IS NOT NULL
 			AND to_regclass('public.project_secrets') IS NOT NULL
 			AND to_regclass('public.project_secret_history') IS NOT NULL
+			AND to_regclass('public.project_secret_authorities') IS NOT NULL
+			AND to_regclass('public.project_secret_devices') IS NOT NULL
+			AND to_regclass('public.project_secret_device_packages') IS NOT NULL
+			AND to_regclass('public.project_secret_read_nonces') IS NOT NULL
 			AND to_regclass('public.secret_encryption_check') IS NOT NULL
 			AND to_regclass('public.schema_migrations') IS NOT NULL`).Scan(&ok); err != nil {
 		return fmt.Errorf("inspect database schema: %w", err)

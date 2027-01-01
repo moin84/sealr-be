@@ -3,6 +3,9 @@ package app_test
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"filippo.io/age"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -23,6 +27,7 @@ import (
 	"sealr/internal/modules/project"
 	"sealr/internal/modules/secret"
 	"sealr/internal/modules/user"
+	"sealr/internal/secretwire"
 	"sealr/internal/transport/httpapi"
 )
 
@@ -287,6 +292,57 @@ func TestProjectSecrets(t *testing.T) {
 		t.Fatal("database must contain authenticated ciphertext")
 	}
 
+	protected := request("POST", environments, adminToken, `{"name":"protected","client_encrypted":true}`, http.StatusCreated)
+	var mode struct {
+		ID              uuid.UUID
+		ClientEncrypted bool `json:"client_encrypted"`
+	}
+	if err := json.Unmarshal(protected.Body.Bytes(), &mode); err != nil || !mode.ClientEncrypted || mode.ID == uuid.Nil {
+		t.Fatalf("invalid protected environment: %v", err)
+	}
+	protectedPath := environments + "/" + mode.ID.String()
+	protectedSecrets := protectedPath + "/secrets"
+	data := bytes.Repeat([]byte{1}, 32)
+	fingerprint := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{3}, 32))
+	protectedBody := fmt.Sprintf(`{"key":"API_TOKEN","ciphertext":%q,"key_fingerprint":%q}`, base64.StdEncoding.EncodeToString(data), fingerprint)
+	request("POST", protectedSecrets, superToken, protectedBody, http.StatusForbidden)
+	request("POST", protectedSecrets, adminToken, body, http.StatusConflict)
+	request("POST", secrets, adminToken, protectedBody, http.StatusConflict)
+	request("PUT", protectedPath+"/members/"+writer.ID.String(), adminToken, `{"add":true}`, http.StatusNoContent)
+	request("POST", protectedSecrets, writerToken, protectedBody, http.StatusConflict)
+	saved := request("POST", protectedSecrets, adminToken, protectedBody, http.StatusCreated)
+	var savedSecret struct{ ID uuid.UUID }
+	if err := json.Unmarshal(saved.Body.Bytes(), &savedSecret); err != nil || savedSecret.ID == uuid.Nil {
+		t.Fatalf("invalid protected secret metadata: %v", err)
+	}
+	protectedValue := protectedSecrets + "/" + savedSecret.ID.String()
+	request("GET", protectedValue, adminToken, "", http.StatusConflict)
+	request("GET", protectedPath+"/secret-history/1/values", adminToken, "", http.StatusConflict)
+	request("GET", protectedValue+"?ciphertext=1", superToken, "", http.StatusForbidden)
+	request("GET", protectedValue+"?ciphertext=1", readerToken, "", http.StatusForbidden)
+	request("PUT", protectedPath+"/members/"+reader.ID.String(), adminToken, `{"add":false}`, http.StatusNoContent)
+	protectedRead := request("GET", protectedValue+"?ciphertext=1", readerToken, "", http.StatusOK)
+	var protectedResponse struct {
+		Value      *string
+		Ciphertext []byte
+	}
+	if err := json.Unmarshal(protectedRead.Body.Bytes(), &protectedResponse); err != nil ||
+		protectedResponse.Value != nil || !bytes.Equal(protectedResponse.Ciphertext, data) {
+		t.Fatal("protected read must return exactly the uploaded ciphertext")
+	}
+	request("PATCH", protectedValue, readerToken, protectedBody, http.StatusForbidden)
+	request("PATCH", protectedValue, adminToken, `{"value":"plaintext"}`, http.StatusConflict)
+	replacement := bytes.Repeat([]byte{2}, 32)
+	wrongFingerprint := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{4}, 32))
+	badUpdate := fmt.Sprintf(`{"ciphertext":%q,"key_fingerprint":%q}`, base64.StdEncoding.EncodeToString(replacement), wrongFingerprint)
+	request("PATCH", protectedValue, writerToken, badUpdate, http.StatusConflict)
+	update := fmt.Sprintf(`{"ciphertext":%q,"key_fingerprint":%q}`, base64.StdEncoding.EncodeToString(replacement), fingerprint)
+	request("PATCH", protectedValue, writerToken, update, http.StatusOK)
+	if err := pool.QueryRow(ctx, "SELECT ciphertext FROM project_secrets WHERE id = $1", savedSecret.ID).Scan(&ciphertext); err != nil ||
+		!bytes.Equal(ciphertext, replacement) {
+		t.Fatal("protected ciphertext must be stored as received")
+	}
+
 	wrongKey := cfg
 	wrongKey.SecretEncryptionKey = bytes.Repeat([]byte{0x42}, 32)
 	misconfigured, err := app.New(wrongKey, bundle, logger)
@@ -321,6 +377,160 @@ func TestProjectSecrets(t *testing.T) {
 	router = httpapi.NewRouter(disabled.Auth, disabled.Passwords, disabled.Signup, disabled.Invite, disabled.Workspace, disabled.Project, disabled.Secrets, disabled, cfg, logger)
 	request("GET", resource, readerToken, "", http.StatusServiceUnavailable)
 	request("POST", secrets, adminToken, body, http.StatusServiceUnavailable)
+	request("GET", protectedValue+"?ciphertext=1", readerToken, "", http.StatusOK)
+	request("DELETE", protectedPath+"/members/"+reader.ID.String(), adminToken, "", http.StatusNoContent)
+	request("GET", protectedValue+"?ciphertext=1", readerToken, "", http.StatusForbidden)
+	t.Run("managed devices", func(t *testing.T) {
+		testManagedSecretDevices(t, request, environments, projectID, admin.ID, adminToken, reader.ID, readerToken)
+	})
+	t.Run("project admin assignments", func(t *testing.T) {
+		path := "/api/projects/" + projectID.String() + "/members"
+		otherPath := "/api/projects/" + otherID.String() + "/members"
+		assignment := fmt.Sprintf(`{"email":%q,"role":"member","permissions":{"add":true}}`, otherAdmin.Email)
+		request("POST", otherPath, adminToken, assignment, http.StatusForbidden)
+		request("POST", path, readerToken, assignment, http.StatusForbidden)
+		request("POST", path, adminToken, fmt.Sprintf(`{"email":%q,"role":"project_admin"}`, otherAdmin.Email), http.StatusForbidden)
+		request("POST", path, adminToken, assignment, http.StatusCreated)
+		request("POST", path, adminToken, assignment, http.StatusConflict)
+		detail := request("GET", "/api/projects/"+projectID.String(), otherToken, "", http.StatusOK)
+		if !strings.Contains(detail.Body.String(), `"my_role":"member"`) {
+			t.Fatal("new member's existing session cannot see the project role")
+		}
+
+		pendingEmail := uuid.NewString() + "@example.com"
+		pending := fmt.Sprintf(`{"email":%q,"role":"member"}`, pendingEmail)
+		request("POST", path, adminToken, pending, http.StatusNotFound)
+		if _, err := application.Invite.Create(ctx, pendingEmail, time.Now().Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		request("POST", path, adminToken, pending, http.StatusCreated)
+		roster := request("GET", path, adminToken, "", http.StatusOK)
+		if !strings.Contains(roster.Body.String(), pendingEmail) {
+			t.Fatal("project admin cannot see the pending assignment")
+		}
+		roster = request("GET", path, readerToken, "", http.StatusOK)
+		if strings.Contains(roster.Body.String(), pendingEmail) {
+			t.Fatal("regular member can see the pending assignment")
+		}
+	})
+}
+
+func testManagedSecretDevices(t *testing.T, request func(string, string, string, string, int) *httptest.ResponseRecorder,
+	environments string, projectID, adminID uuid.UUID, adminToken string, readerID uuid.UUID, readerToken string,
+) {
+	t.Helper()
+	encode := func(body any) string {
+		t.Helper()
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	created := request("POST", environments, adminToken, `{"name":"managed","client_encrypted":true,"managed_keys":true}`, http.StatusCreated)
+	var environment struct{ ID uuid.UUID }
+	if err := json.Unmarshal(created.Body.Bytes(), &environment); err != nil || environment.ID == uuid.Nil {
+		t.Fatal("missing managed environment ID")
+	}
+	env := environments + "/" + environment.ID.String()
+	devices := strings.TrimSuffix(environments, "/environments") + "/secret-devices"
+	secrets := env + "/secrets"
+	authorityPublic, authority, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enroll := func(actor uuid.UUID, token string) (secretwire.Device, ed25519.PrivateKey, secretwire.Delivery) {
+		t.Helper()
+		identity, err := age.GenerateX25519Identity()
+		if err != nil {
+			t.Fatal(err)
+		}
+		key, signingKey, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		device := secretwire.Device{ID: uuid.New(), Recipient: identity.Recipient().String(), SigningKey: key}
+		enrollment := secretwire.Enrollment{Device: device}
+		enrollment.Sign(projectID, signingKey)
+		request("POST", devices, token, encode(enrollment), http.StatusOK)
+		device.User = actor
+		opaque := []byte("opaque test packet")
+		grant := secretwire.Grant{
+			Project: projectID, Environment: environment.ID, Device: device, Authority: authorityPublic,
+			PackageHash: secretwire.Digest(opaque),
+		}
+		grant.Sign(authority)
+		return device, signingKey, secretwire.Delivery{Grant: grant, Package: opaque}
+	}
+	admin, adminSigner, adminPackage := enroll(adminID, adminToken)
+	reader, readerSigner, readerPackage := enroll(readerID, readerToken)
+	packages := env + "/device-packages"
+	request("PUT", packages, readerToken, encode(readerPackage), http.StatusForbidden)
+	request("PUT", packages, adminToken, encode(readerPackage), http.StatusForbidden)
+	request("PUT", env+"/members/"+readerID.String(), adminToken, `{"add":false}`, http.StatusNoContent)
+	request("PUT", packages, adminToken, encode(readerPackage), http.StatusNoContent)
+	request("PUT", packages, adminToken, encode(adminPackage), http.StatusNoContent)
+	request("GET", packages+"/"+admin.ID.String(), readerToken, "", http.StatusForbidden)
+
+	secretID := uuid.New()
+	fingerprint := bytes.Repeat([]byte{9}, 32)
+	data := bytes.Repeat([]byte{8}, 32)
+	operation := func(device secretwire.Device, signingKey ed25519.PrivateKey, action, key string, previous uuid.UUID, content, keyID []byte) secretwire.Operation {
+		t.Helper()
+		op := secretwire.Operation{ID: uuid.New(), Device: device.ID, Project: projectID, Environment: environment.ID,
+			Secret: secretID, Previous: previous, Action: action, Key: key, Data: secretwire.Digest(content),
+			Fingerprint: keyID, Expires: time.Now().Add(time.Minute).Unix()}
+		op.Sign(signingKey)
+		return op
+	}
+	create := operation(admin, adminSigner, "create", "TOKEN", uuid.Nil, data, fingerprint)
+	record := map[string]any{"key": "TOKEN", "ciphertext": data, "key_fingerprint": fingerprint}
+	request("POST", secrets, adminToken, encode(record), http.StatusForbidden)
+	record["operation"] = create
+	request("POST", secrets, adminToken, encode(record), http.StatusCreated)
+
+	path := secrets + "/" + secretID.String()
+	request("GET", path+"?ciphertext=1", readerToken, "", http.StatusForbidden)
+	read := operation(reader, readerSigner, "read", "", uuid.Nil, nil, nil)
+	res := request("POST", path+"/ciphertext", readerToken, encode(read), http.StatusOK)
+	var fetched struct {
+		Proof *secretwire.Proof `json:"proof"`
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &fetched); err != nil ||
+		fetched.Proof == nil || !fetched.Proof.Verify() || fetched.Proof.Operation.ID != create.ID {
+		t.Fatal("read did not return verifiable provenance")
+	}
+	request("POST", path+"/ciphertext", readerToken, encode(read), http.StatusConflict)
+	request("POST", path+"/ciphertext", adminToken, encode(read), http.StatusForbidden)
+
+	freshData := bytes.Repeat([]byte{7}, 32)
+	update := operation(admin, adminSigner, "update", "TOKEN", create.ID, freshData, fingerprint)
+	request("PATCH", path, adminToken, encode(map[string]any{
+		"ciphertext": data, "key_fingerprint": fingerprint, "operation": update,
+	}), http.StatusForbidden)
+	request("PATCH", path, adminToken, encode(map[string]any{
+		"ciphertext": freshData, "key_fingerprint": fingerprint, "operation": update,
+	}), http.StatusOK)
+	request("PATCH", path, adminToken, encode(map[string]any{
+		"ciphertext": freshData, "key_fingerprint": fingerprint, "operation": update,
+	}), http.StatusConflict)
+	history := request("GET", env+"/secret-history", readerToken, "", http.StatusOK)
+	if !strings.Contains(history.Body.String(), update.ID.String()) {
+		t.Fatal("verified update missing from history")
+	}
+
+	request("DELETE", env+"/members/"+readerID.String(), adminToken, "", http.StatusNoContent)
+	request("PUT", env+"/members/"+readerID.String(), adminToken, `{"add":false}`, http.StatusNoContent)
+	read = operation(reader, readerSigner, "read", "", uuid.Nil, nil, nil)
+	request("POST", path+"/ciphertext", readerToken, encode(read), http.StatusForbidden)
+	request("PUT", packages, adminToken, encode(readerPackage), http.StatusNoContent)
+	request("DELETE", devices+"/"+reader.ID.String(), adminToken, "", http.StatusNoContent)
+	request("POST", path+"/ciphertext", readerToken, encode(read), http.StatusForbidden)
+
+	request("DELETE", path, adminToken, "", http.StatusForbidden)
+	deletion := operation(admin, adminSigner, "delete", "TOKEN", update.ID, nil, nil)
+	request("DELETE", path, adminToken, encode(deletion), http.StatusNoContent)
+	request("POST", secrets, adminToken, encode(record), http.StatusConflict)
 }
 
 func TestProjectSecretUpdateAndDelete(t *testing.T) {
@@ -586,13 +796,19 @@ func TestProjectSecretsSchemaReport(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantColumns := map[string]string{
-		"project_environments.name":           "text",
-		"project_environment_members.can_add": "boolean",
-		"project_secrets.ciphertext":          "bytea",
-		"project_secret_history.actor_id":     "uuid",
-		"project_secret_history.secret_id":    "uuid",
-		"project_secret_history.changed_at":   "timestamp with time zone",
-		"secret_encryption_check.key_check":   "bytea",
+		"project_environments.client_encrypted":   "boolean",
+		"project_environments.managed_keys":       "boolean",
+		"project_secret_authorities.signing_key":  "bytea",
+		"project_secret_devices.signing_key":      "bytea",
+		"project_secret_device_packages.delivery": "jsonb",
+		"project_secret_read_nonces.expires_at":   "timestamp with time zone",
+		"project_environments.name":               "text",
+		"project_environment_members.can_add":     "boolean",
+		"project_secrets.ciphertext":              "bytea",
+		"project_secret_history.actor_id":         "uuid",
+		"project_secret_history.secret_id":        "uuid",
+		"project_secret_history.changed_at":       "timestamp with time zone",
+		"secret_encryption_check.key_check":       "bytea",
 	}
 	wantSnapshots := map[string]bool{"previous_ciphertext": true, "current_ciphertext": true}
 	for _, col := range report.Columns {

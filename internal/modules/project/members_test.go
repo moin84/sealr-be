@@ -66,7 +66,7 @@ func (f *fakeMembershipRepository) ListPage(context.Context, uuid.UUID, bool, Li
 	return []Membership{}, 0, nil
 }
 
-func (f *fakeMembershipRepository) Assign(_ context.Context, input Assignment) (Membership, error) {
+func (f *fakeMembershipRepository) Assign(_ context.Context, input Assignment, _ uuid.UUID) (Membership, error) {
 	f.assignment = input
 	return Membership{ProjectID: input.ProjectID, UserEmail: input.Email, Role: input.Role, Permissions: input.Permissions}, f.createErr
 }

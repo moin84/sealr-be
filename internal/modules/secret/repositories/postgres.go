@@ -11,10 +11,12 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"sealr/internal/modules/project"
 	"sealr/internal/modules/secret"
+	"sealr/internal/secretwire"
 )
 
 type Repository struct {
@@ -54,13 +56,17 @@ func (r *Repository) CheckEncryptionKey(ctx context.Context, check []byte, verif
 
 func verifyExistingSecrets(ctx context.Context, tx pgx.Tx, verify func(secret.Scope, secret.EncryptedSecret) error) error {
 	rows, err := tx.Query(ctx, `
-		SELECT project_id, environment_id, id, key, ciphertext FROM project_secrets
+		SELECT s.project_id, s.environment_id, s.id, s.key, s.ciphertext
+		FROM project_secrets s
+		JOIN project_environments e ON e.project_id = s.project_id AND e.id = s.environment_id
+		WHERE NOT e.client_encrypted
 		UNION ALL
 		SELECT h.project_id, h.environment_id, h.secret_id, snapshot.key, snapshot.ciphertext
 		FROM project_secret_history h
+		JOIN project_environments e ON e.project_id = h.project_id AND e.id = h.environment_id
 		CROSS JOIN LATERAL (VALUES (h.previous_key, h.previous_ciphertext), (h.current_key, h.current_ciphertext))
 			AS snapshot(key, ciphertext)
-		WHERE snapshot.key IS NOT NULL`)
+		WHERE snapshot.key IS NOT NULL AND NOT e.client_encrypted`)
 	if err != nil {
 		return err
 	}
@@ -105,65 +111,96 @@ type operations struct {
 	actorID uuid.UUID
 }
 
-func (r operations) CreateEnvironment(ctx context.Context, projectID uuid.UUID, name string) (secret.Environment, error) {
-	env := secret.Environment{CanAdd: true}
+func (r operations) CreateEnvironment(ctx context.Context, projectID uuid.UUID, name string, clientEncrypted, managedKeys bool) (secret.Environment, error) {
+	env := secret.Environment{CanAdd: true, CanUpdate: true, CanDelete: true}
 	err := r.tx.QueryRow(ctx, `
-		INSERT INTO project_environments (project_id, name) VALUES ($1, $2)
-		RETURNING id, project_id, name, created_at`, projectID, name).
-		Scan(&env.ID, &env.ProjectID, &env.Name, &env.CreatedAt)
+		INSERT INTO project_environments (project_id, name, client_encrypted, managed_keys) VALUES ($1, $2, $3, $4)
+		RETURNING id, project_id, name, created_at, client_encrypted, managed_keys`, projectID, name, clientEncrypted, managedKeys).
+		Scan(&env.ID, &env.ProjectID, &env.Name, &env.CreatedAt, &env.ClientEncrypted, &env.ManagedKeys)
 	return env, mapError(err)
 }
 
 func (r operations) RenameEnvironment(ctx context.Context, scope secret.Scope, name string) (secret.Environment, error) {
-	env := secret.Environment{CanAdd: true}
+	env := secret.Environment{CanAdd: true, CanUpdate: true, CanDelete: true}
 	err := r.tx.QueryRow(ctx, `
 		UPDATE project_environments SET name = $3
 		WHERE project_id = $1 AND id = $2
-		RETURNING id, project_id, name, created_at`, scope.ProjectID, scope.EnvironmentID, name).
-		Scan(&env.ID, &env.ProjectID, &env.Name, &env.CreatedAt)
+		RETURNING id, project_id, name, created_at, client_encrypted, managed_keys`, scope.ProjectID, scope.EnvironmentID, name).
+		Scan(&env.ID, &env.ProjectID, &env.Name, &env.CreatedAt, &env.ClientEncrypted, &env.ManagedKeys)
 	return env, mapError(err)
 }
 
-func (r operations) ListEnvironments(ctx context.Context, projectID, userID uuid.UUID, projectAdmin, projectCanAdd bool) ([]secret.Environment, error) {
+func (r operations) ListEnvironments(ctx context.Context, projectID, userID uuid.UUID, projectAdmin bool) ([]secret.Environment, error) {
 	rows, err := r.tx.Query(ctx, `
-		SELECT e.id, e.project_id, e.name, e.created_at, ($3 OR COALESCE(g.can_add AND $4, false))
+		SELECT e.id, e.project_id, e.name, e.created_at, ($3 OR COALESCE(g.can_add, false)),
+		       ($3 OR COALESCE(g.can_update, false)), ($3 OR COALESCE(g.can_delete, false)), e.client_encrypted, e.managed_keys
 		FROM project_environments e
 		LEFT JOIN project_environment_members g
 			ON g.project_id = e.project_id AND g.environment_id = e.id AND g.user_id = $2
 		WHERE e.project_id = $1 AND ($3 OR g.user_id IS NOT NULL)
-		ORDER BY e.name`, projectID, userID, projectAdmin, projectCanAdd)
+		ORDER BY e.name`, projectID, userID, projectAdmin)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, pgx.RowToStructByPos[secret.Environment])
 }
 
-func (r operations) EnvironmentGrant(ctx context.Context, scope secret.Scope, userID uuid.UUID) (*bool, error) {
-	var id uuid.UUID
+func (r operations) EnvironmentGrant(ctx context.Context, scope secret.Scope, userID uuid.UUID) (*secret.EnvironmentGrant, bool, error) {
+	var clientEncrypted bool
 	err := r.tx.QueryRow(ctx, `
-		SELECT id FROM project_environments
-		WHERE project_id = $1 AND id = $2 FOR KEY SHARE`, scope.ProjectID, scope.EnvironmentID).Scan(&id)
+		SELECT client_encrypted FROM project_environments
+		WHERE project_id = $1 AND id = $2 FOR KEY SHARE`, scope.ProjectID, scope.EnvironmentID).Scan(&clientEncrypted)
 	if err != nil {
-		return nil, mapError(err)
+		return nil, false, mapError(err)
 	}
 
-	var canAdd bool
+	grant := secret.EnvironmentGrant{UserID: userID}
 	err = r.tx.QueryRow(ctx, `
-		SELECT can_add FROM project_environment_members
+		SELECT can_add, can_update, can_delete FROM project_environment_members
 		WHERE project_id = $1 AND environment_id = $2 AND user_id = $3
-		FOR SHARE`, scope.ProjectID, scope.EnvironmentID, userID).Scan(&canAdd)
+		FOR SHARE`, scope.ProjectID, scope.EnvironmentID, userID).Scan(&grant.CanAdd, &grant.CanUpdate, &grant.CanDelete)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
+		return nil, clientEncrypted, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return &canAdd, nil
+	return &grant, clientEncrypted, nil
+}
+
+func (r operations) CheckClientKey(ctx context.Context, scope secret.Scope, fingerprint []byte) error {
+	var current []byte
+	err := r.tx.QueryRow(ctx, `
+		SELECT client_key_fingerprint FROM project_environments
+		WHERE project_id = $1 AND id = $2 AND client_encrypted
+		FOR NO KEY UPDATE`, scope.ProjectID, scope.EnvironmentID).Scan(&current)
+	if err != nil {
+		return mapError(err)
+	}
+	if current != nil {
+		if !bytes.Equal(current, fingerprint) {
+			return secret.ErrClientKeyMismatch
+		}
+		return nil
+	}
+	result, err := r.tx.Exec(ctx, `
+		UPDATE project_environments e SET client_key_fingerprint = $3
+		WHERE e.project_id = $1 AND e.id = $2 AND EXISTS (
+			SELECT 1 FROM project_members m
+			WHERE m.project_id = e.project_id AND m.user_id = $4 AND m.role = 'project_admin'
+		)`, scope.ProjectID, scope.EnvironmentID, fingerprint, r.actorID)
+	if err != nil {
+		return mapError(err)
+	}
+	if result.RowsAffected() == 0 {
+		return secret.ErrClientKeyMismatch
+	}
+	return nil
 }
 
 func (r operations) ListEnvironmentGrants(ctx context.Context, scope secret.Scope) ([]secret.EnvironmentGrant, error) {
 	rows, err := r.tx.Query(ctx, `
-		SELECT user_id, can_add FROM project_environment_members
+		SELECT user_id, can_add, can_update, can_delete FROM project_environment_members
 		WHERE project_id = $1 AND environment_id = $2 ORDER BY user_id`, scope.ProjectID, scope.EnvironmentID)
 	if err != nil {
 		return nil, err
@@ -171,16 +208,17 @@ func (r operations) ListEnvironmentGrants(ctx context.Context, scope secret.Scop
 	return pgx.CollectRows(rows, pgx.RowToStructByPos[secret.EnvironmentGrant])
 }
 
-func (r operations) SetEnvironmentGrant(ctx context.Context, scope secret.Scope, userID uuid.UUID, canAdd bool) error {
+func (r operations) SetEnvironmentGrant(ctx context.Context, scope secret.Scope, userID uuid.UUID, grant secret.EnvironmentGrant) error {
 	result, err := r.tx.Exec(ctx, `
-		INSERT INTO project_environment_members (project_id, environment_id, user_id, can_add)
-		SELECT e.project_id, e.id, m.user_id, $4
+		INSERT INTO project_environment_members (project_id, environment_id, user_id, can_add, can_update, can_delete)
+		SELECT e.project_id, e.id, m.user_id, $4, $5, $6
 		FROM project_environments e
 		JOIN project_members m ON m.project_id = e.project_id AND m.user_id = $3
 		JOIN users u ON u.id = m.user_id AND u.status = 'active' AND u.role = 'user'
 		WHERE e.project_id = $1 AND e.id = $2
-		ON CONFLICT (project_id, environment_id, user_id) DO UPDATE SET can_add = EXCLUDED.can_add`,
-		scope.ProjectID, scope.EnvironmentID, userID, canAdd)
+		ON CONFLICT (project_id, environment_id, user_id) DO UPDATE SET
+		  can_add = EXCLUDED.can_add, can_update = EXCLUDED.can_update, can_delete = EXCLUDED.can_delete`,
+		scope.ProjectID, scope.EnvironmentID, userID, grant.CanAdd, grant.CanUpdate, grant.CanDelete)
 	if err != nil {
 		return mapError(err)
 	}
@@ -194,19 +232,27 @@ func (r operations) DeleteEnvironmentGrant(ctx context.Context, scope secret.Sco
 	_, err := r.tx.Exec(ctx, `
 		DELETE FROM project_environment_members WHERE project_id = $1 AND environment_id = $2 AND user_id = $3`,
 		scope.ProjectID, scope.EnvironmentID, userID)
+	if err != nil {
+		return err
+	}
+	_, err = r.tx.Exec(ctx, `
+		DELETE FROM project_secret_device_packages p USING project_secret_devices d
+		WHERE p.project_id = $1 AND p.environment_id = $2
+		  AND d.project_id = p.project_id AND d.id = p.device_id AND d.user_id = $3`,
+		scope.ProjectID, scope.EnvironmentID, userID)
 	return err
 }
 
 func (r operations) CreateSecret(ctx context.Context, scope secret.Scope, entry secret.EncryptedSecret) (secret.Metadata, error) {
 	err := r.tx.QueryRow(ctx, `
-		INSERT INTO project_secrets (id, project_id, environment_id, key, ciphertext)
-		VALUES ($1, $2, $3, $4, $5)
-		RETURNING created_at`, entry.ID, scope.ProjectID, scope.EnvironmentID, entry.Key, entry.Ciphertext).
+		INSERT INTO project_secrets (id, project_id, environment_id, key, ciphertext, revision)
+		VALUES ($1, $2, $3, $4, $5, $6)
+		RETURNING created_at`, entry.ID, scope.ProjectID, scope.EnvironmentID, entry.Key, entry.Ciphertext, revision(entry.Proof)).
 		Scan(&entry.CreatedAt)
 	if err != nil {
 		return secret.Metadata{}, mapError(err)
 	}
-	err = r.recordSecretChange(ctx, scope, entry.ID, "create", nil, &entry)
+	err = r.recordSecretChange(ctx, scope, entry.ID, "create", nil, &entry, entry.Proof)
 	return entry.Metadata, err
 }
 
@@ -277,19 +323,20 @@ func (r operations) ListSecretsPage(ctx context.Context, scope secret.Scope, inp
 func (r operations) GetSecret(ctx context.Context, scope secret.Scope, id uuid.UUID) (secret.EncryptedSecret, error) {
 	var entry secret.EncryptedSecret
 	err := r.tx.QueryRow(ctx, `
-		SELECT id, key, created_at, ciphertext FROM project_secrets
-		WHERE project_id = $1 AND environment_id = $2 AND id = $3`, scope.ProjectID, scope.EnvironmentID, id).
-		Scan(&entry.ID, &entry.Key, &entry.CreatedAt, &entry.Ciphertext)
+		SELECT s.id, s.key, s.created_at, s.ciphertext, s.revision, h.device_proof
+		FROM project_secrets s LEFT JOIN project_secret_history h ON h.operation_id = s.revision
+		WHERE s.project_id = $1 AND s.environment_id = $2 AND s.id = $3`, scope.ProjectID, scope.EnvironmentID, id).
+		Scan(&entry.ID, &entry.Key, &entry.CreatedAt, &entry.Ciphertext, nullableRevision(&entry), &entry.Proof)
 	return entry, mapError(err)
 }
 
 func (r operations) UpdateSecret(ctx context.Context, scope secret.Scope, id uuid.UUID, update func(secret.EncryptedSecret) (secret.EncryptedSecret, error)) (secret.Metadata, error) {
 	var entry secret.EncryptedSecret
 	err := r.tx.QueryRow(ctx, `
-		SELECT id, key, created_at, ciphertext FROM project_secrets
+		SELECT id, key, created_at, ciphertext, revision FROM project_secrets
 		WHERE project_id = $1 AND environment_id = $2 AND id = $3
 		FOR UPDATE`, scope.ProjectID, scope.EnvironmentID, id).
-		Scan(&entry.ID, &entry.Key, &entry.CreatedAt, &entry.Ciphertext)
+		Scan(&entry.ID, &entry.Key, &entry.CreatedAt, &entry.Ciphertext, nullableRevision(&entry))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return secret.Metadata{}, secret.ErrNotFound
 	}
@@ -300,33 +347,59 @@ func (r operations) UpdateSecret(ctx context.Context, scope secret.Scope, id uui
 	if err != nil {
 		return secret.Metadata{}, err
 	}
-	if updated.Key == entry.Key && bytes.Equal(updated.Ciphertext, entry.Ciphertext) {
+	if updated.Key == entry.Key && updated.Proof == nil && bytes.Equal(updated.Ciphertext, entry.Ciphertext) {
 		return entry.Metadata, nil
 	}
 	err = r.tx.QueryRow(ctx, `
-		UPDATE project_secrets SET key = $3, ciphertext = $4
+		UPDATE project_secrets SET key = $3, ciphertext = $4, revision = $6
 		WHERE project_id = $1 AND environment_id = $2 AND id = $5
 		RETURNING id, key, created_at`,
-		scope.ProjectID, scope.EnvironmentID, updated.Key, updated.Ciphertext, id).
+		scope.ProjectID, scope.EnvironmentID, updated.Key, updated.Ciphertext, id, revision(updated.Proof)).
 		Scan(&updated.ID, &updated.Key, &updated.CreatedAt)
 	if err != nil {
 		return secret.Metadata{}, mapError(err)
 	}
-	err = r.recordSecretChange(ctx, scope, id, "update", &entry, &updated)
+	err = r.recordSecretChange(ctx, scope, id, "update", &entry, &updated, updated.Proof)
 	return updated.Metadata, err
 }
 
-func (r operations) DeleteSecret(ctx context.Context, scope secret.Scope, id uuid.UUID) error {
+func (r operations) DeleteSecret(ctx context.Context, scope secret.Scope, id uuid.UUID, validate func(secret.EncryptedSecret) (*secretwire.Proof, error)) error {
 	entry := secret.EncryptedSecret{Metadata: secret.Metadata{ID: id}}
 	err := r.tx.QueryRow(ctx, `
 		DELETE FROM project_secrets
 		WHERE project_id = $1 AND environment_id = $2 AND id = $3
-		RETURNING key, ciphertext`, scope.ProjectID, scope.EnvironmentID, id).
-		Scan(&entry.Key, &entry.Ciphertext)
+		RETURNING key, ciphertext, revision`, scope.ProjectID, scope.EnvironmentID, id).
+		Scan(&entry.Key, &entry.Ciphertext, nullableRevision(&entry))
 	if err != nil {
 		return mapError(err)
 	}
-	return r.recordSecretChange(ctx, scope, id, "delete", &entry, nil)
+	proof, err := validate(entry)
+	if err != nil {
+		return err
+	}
+	return r.recordSecretChange(ctx, scope, id, "delete", &entry, nil, proof)
+}
+
+func revision(proof *secretwire.Proof) *uuid.UUID {
+	if proof == nil {
+		return nil
+	}
+	return &proof.Operation.ID
+}
+
+type revisionScanner struct {
+	entry *secret.EncryptedSecret
+}
+
+func (s revisionScanner) ScanUUID(value pgtype.UUID) error {
+	if value.Valid {
+		s.entry.Revision = uuid.UUID(value.Bytes)
+	}
+	return nil
+}
+
+func nullableRevision(entry *secret.EncryptedSecret) revisionScanner {
+	return revisionScanner{entry: entry}
 }
 
 func mapError(err error) error {

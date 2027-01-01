@@ -198,7 +198,7 @@ The append-only migration `20261228120000_project_secrets.sql` adds three tables
 
 | Table | Columns | Constraints |
 | --- | --- | --- |
-| `project_environments` | `id`, `project_id`, `name`, `created_at` | Unique name within a project. |
+| `project_environments` | `id`, `project_id`, `name`, `created_at`, `client_encrypted`, `client_key_fingerprint` | Unique name within a project. A client key fingerprint is optional until the first protected write. A present fingerprint must be 32 bytes and belong to a protected environment. |
 | `project_environment_members` | `project_id`, `environment_id`, `user_id`, `can_add` | One grant per scoped environment and member. Composite foreign keys require an environment and project membership in the same project. Removing either cascades to its grants. |
 | `project_secrets` | `id`, `project_id`, `environment_id`, `key`, `ciphertext`, `created_at` | Unique key within the scoped environment. A composite foreign key ties every secret to an environment in its own project. Deleting the environment cascades to its secrets. |
 
@@ -206,7 +206,11 @@ The append-only migration `20261228130000_secret_encryption_check.sql` adds the 
 
 The append-only migration `20261228150000_secret_history.sql` adds `project_secret_history`. Each event stores the action, secret UUID, timestamp, author ID, author name and email at the time of the change, and before and after key/ciphertext snapshots. Create events have no prior snapshot and delete events have no new snapshot. Each mutation commits with its event. Events survive deletion of individual secrets and cascade with the environment. Indexes support browsing an environment or filtering its history by secret UUID. Deployment starts recording new changes and leaves prior activity unrecorded.
 
-The deployment key stays outside PostgreSQL. Go's HKDF-SHA-256 derives a 256-bit key for each immutable project UUID with a versioned context. The API encrypts values with AES-256-GCM using a fresh random nonce. Authentication binds the ciphertext to the project, environment, secret ID, and secret key name. PostgreSQL holds the nonce and authentication tag inside `ciphertext`. Environment names, secret key names, and timestamps are stored as metadata.
+For server-encrypted environments, the deployment key stays outside PostgreSQL. Go's HKDF-SHA-256 derives a 256-bit key for each immutable project UUID with a versioned context. The API encrypts values with AES-256-GCM using a fresh random nonce. Authentication binds the ciphertext to the project, environment, secret ID, and secret key name. PostgreSQL holds the nonce and authentication tag inside `ciphertext`.
+
+The client-encryption migrations add the fixed environment mode and a write-time key fingerprint. Existing environments keep server-side encryption. Protected environments store client ciphertext unchanged, including in history snapshots. The server's deployment-key check skips protected ciphertext. Environment names, secret key names, and timestamps are stored as metadata in both modes.
+
+The managed-device migration adds the fixed `managed_keys` environment mode. `project_secret_authorities` stores the project signing public key. `project_secret_devices` binds enrolled public keys to project users and records revocation. `project_secret_device_packages` stores signed grants and opaque device-encrypted packages scoped by project and environment. The live secret revision points to its signed history entry. History keeps verification material after device revocation and enforces unique operation IDs. A short-lived nonce ledger rejects replayed reads.
 
 ## Password recovery
 

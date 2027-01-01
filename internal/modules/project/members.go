@@ -53,7 +53,7 @@ type Assignment struct {
 }
 
 type MembershipRepository interface {
-	Assign(ctx context.Context, input Assignment) (Membership, error)
+	Assign(ctx context.Context, input Assignment, projectAdminID uuid.UUID) (Membership, error)
 	Get(ctx context.Context, projectID, userID uuid.UUID) (Membership, error)
 	List(ctx context.Context, projectID uuid.UUID, includePending bool) ([]Membership, error)
 	ListPage(ctx context.Context, projectID uuid.UUID, includePending bool, input ListInput) ([]Membership, int, error)

@@ -155,15 +155,16 @@ func (s *Service) ListPage(ctx context.Context, actor user.User, input ListInput
 }
 
 // ListMembersPage returns one page of the roster visible to the actor. Pending
-// assignments are visible only to super admins.
+// assignments are visible to super admins and project admins.
 func (s *Service) ListMembersPage(ctx context.Context, actor user.User, projectID uuid.UUID, input ListInput) ([]Membership, int, error) {
 	if actor.Status != user.StatusActive {
 		return nil, 0, ErrForbidden
 	}
-	if _, err := s.GetForActor(ctx, actor, projectID); err != nil {
+	found, err := s.GetForActor(ctx, actor, projectID)
+	if err != nil {
 		return nil, 0, err
 	}
-	return s.memberships.ListPage(ctx, projectID, actor.Role == user.RoleSuperAdmin, input)
+	return s.memberships.ListPage(ctx, projectID, actor.Role == user.RoleSuperAdmin || found.ActorRole == RoleProjectAdmin, input)
 }
 
 // GetForActor returns a project when the actor is a super admin or a member of
@@ -177,32 +178,52 @@ func (s *Service) GetForActor(ctx context.Context, actor user.User, id uuid.UUID
 	if actor.Role == user.RoleSuperAdmin {
 		return found, nil
 	}
-	if _, err := s.memberships.Get(ctx, id, actor.ID); err != nil {
+	membership, err := s.memberships.Get(ctx, id, actor.ID)
+	if err != nil {
 		if errors.Is(err, ErrMembershipNotFound) {
 			return Project{}, ErrForbidden
 		}
 		return Project{}, err
 	}
+	found.ActorRole = membership.Role
 	return found, nil
 }
 
 // ListMembers returns the roster visible to the actor. Pending assignments are
-// visible only to super admins.
+// visible to super admins and project admins.
 func (s *Service) ListMembers(ctx context.Context, actor user.User, projectID uuid.UUID) ([]Membership, error) {
 	if actor.Status != user.StatusActive {
 		return nil, ErrForbidden
 	}
-	if _, err := s.GetForActor(ctx, actor, projectID); err != nil {
+	found, err := s.GetForActor(ctx, actor, projectID)
+	if err != nil {
 		return nil, err
 	}
-	return s.memberships.List(ctx, projectID, actor.Role == user.RoleSuperAdmin)
+	return s.memberships.List(ctx, projectID, actor.Role == user.RoleSuperAdmin || found.ActorRole == RoleProjectAdmin)
 }
 
 // AssignMember gives an invited or active workspace user a role in one project.
 // Account activation makes any pending assignments effective.
 func (s *Service) AssignMember(ctx context.Context, actor user.User, input Assignment) (Membership, error) {
-	if actor.Status != user.StatusActive || actor.Role != user.RoleSuperAdmin {
+	if actor.Status != user.StatusActive {
 		return Membership{}, ErrForbidden
+	}
+	var projectAdminID uuid.UUID
+	if actor.Role != user.RoleSuperAdmin {
+		if actor.Role != user.RoleUser || actor.ID == uuid.Nil {
+			return Membership{}, ErrForbidden
+		}
+		membership, err := s.memberships.Get(ctx, input.ProjectID, actor.ID)
+		if errors.Is(err, ErrMembershipNotFound) {
+			return Membership{}, ErrForbidden
+		}
+		if err != nil {
+			return Membership{}, err
+		}
+		if membership.Role != RoleProjectAdmin {
+			return Membership{}, ErrForbidden
+		}
+		projectAdminID = actor.ID
 	}
 
 	input.Email = user.NormalizeEmail(input.Email)
@@ -212,6 +233,9 @@ func (s *Service) AssignMember(ctx context.Context, actor user.User, input Assig
 	input.Role = Role(strings.TrimSpace(string(input.Role)))
 	switch input.Role {
 	case RoleProjectAdmin:
+		if projectAdminID != uuid.Nil {
+			return Membership{}, ErrForbidden
+		}
 		input.Permissions = AllPermissions()
 	case RoleMember:
 		input.Permissions = MemberPermissions(input.Permissions.Update, input.Permissions.Add, input.Permissions.Delete)
@@ -219,5 +243,5 @@ func (s *Service) AssignMember(ctx context.Context, actor user.User, input Assig
 		return Membership{}, ErrInvalidRole
 	}
 
-	return s.memberships.Assign(ctx, input)
+	return s.memberships.Assign(ctx, input, projectAdminID)
 }

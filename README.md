@@ -6,7 +6,7 @@ The HTTP API reference, including every endpoint, request/response examples, and
 
 Feature overview and implementation notes are in [docs/FEATURES.md](docs/FEATURES.md). The database schema is in [docs/SCHEMA.md](docs/SCHEMA.md). Signup is invitation-only: before the first super admin exists, a one-time `SUPER_USER_CODE` bootstraps the first admin; after that, every signup must redeem a workspace invitation. There is no open normal registration.
 
-The backend intentionally implements a small, complete surface: bootstrap/invitation-gated registration, login, logout, current user, invitation creation for super admins, project creation/update for super admins with a project list for any active user, project assignments and memberships managed by super admins, and health/readiness probes. The login contract matches the existing frontend (`POST /api/session` returning `{user:{name,email}}` plus a `sealr_session` cookie).
+The backend intentionally implements a small, complete surface: bootstrap/invitation-gated registration, login, logout, current user, invitation creation for super admins, project creation/update for super admins with a project list for any active user, project assignments managed by super admins and scoped project admins, and health/readiness probes. The login contract matches the existing frontend (`POST /api/session` returning `{user:{name,email}}` plus a `sealr_session` cookie).
 
 ## Features
 
@@ -18,7 +18,7 @@ The backend intentionally implements a small, complete surface: bootstrap/invita
 - Explicit `role` (`user` or `super_admin`) and account status (`pending`, `active`, or `inactive`) on users. Only `active` users authenticate; pending invitation/bootstrap rows cannot log in, and `inactive` is reserved for general users later.
 - Invitation/join codes: an active super admin calls `POST /api/invitations` with an email; the API creates or renews a pending `users` row, returns the plaintext code/link once, and stores only its SHA-256. The invited user redeems the code with their email and credentials via `POST /api/register`; the response does not set a session cookie, so log in afterward. The code is single-use, expires after `INVITATION_TTL`, and must match the invited email.
 - Projects: an active super admin calls `POST /api/projects` with a name, optional description (up to 500 characters) and optional status (default `active`), and `PATCH /api/projects/{id}` to edit its name, description or status `active`/`draft`/`archived`/`inactive`. Renaming regenerates the slug; duplicate names and colliding renames get a numeric suffix (`project-one-2`). `GET /api/projects` lists a super admin's projects or a regular user's member projects with id/name/slug/status/timestamps and the actual `member_count`; it requires an active session, while create/update require a super-admin session. `GET /api/projects/{id}` returns a project only to a super admin or a member of it.
-- Project assignments: a super admin links a pending or active workspace account to a project through `POST /api/projects/{projectID}/members`. Signup activates all pending assignments. Project admins receive all four permissions and members receive View plus any chosen permissions.
+- Project assignments: super admins can assign either project role, and project admins can add regular members to their own projects through `POST /api/projects/{projectID}/members`. Signup activates all pending assignments. Project admins receive all four permissions and members receive View plus any chosen permissions.
 - Modular monolith with `user`, `auth`, `signup`, `superuser`, `invite`, and `project` capabilities, repository ports, and PostgreSQL repository implementations.
 - PostgreSQL-only RDBMS persistence. The storage composition bundle keeps the app independent of the pool/SQL adapters so a replacement PostgreSQL connection can be opened, migrated, and verified separately.
 - `api schema` and `api config` expose the live columns/defaults/indexes and non-secret configuration (DSN password redacted; `super_user_code_set` only).
@@ -320,6 +320,7 @@ make lint       # gofmt check + go vet
 make test       # go test ./...
 make test-integration # migration idempotence and super-user/invitation flow against PostgreSQL
 make build      # build bin/api
+make build-cli  # build bin/sealr for project secret operations
 make run        # run with go run (set DATABASE_URL and SUPER_USER_CODE)
 make migrate    # run pending migrations via Docker (honors DATABASE_URL)
 make deploy     # migrate, up, wait for readiness

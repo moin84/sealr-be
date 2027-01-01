@@ -1,6 +1,6 @@
 SHELL := /bin/bash
 
-.PHONY: test test-verbose test-integration lint build run migrate deploy docker-up docker-down
+.PHONY: test test-verbose test-integration lint build build-cli run migrate deploy docker-up docker-down
 
 test:
 	go test ./...
@@ -18,6 +18,9 @@ lint:
 
 build:
 	go build -o bin/api ./cmd/api
+
+build-cli:
+	go build -o bin/sealr ./cmd/sealr
 
 run:
 	go run ./cmd/api

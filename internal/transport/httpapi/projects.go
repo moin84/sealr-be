@@ -181,21 +181,24 @@ func (h *getProjectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "Authentication required.")
 		return
 	}
-	project, err := h.project.GetForActor(r.Context(), actor, id)
+	found, err := h.project.GetForActor(r.Context(), actor, id)
 	if err != nil {
 		writeProjectError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, projectListItem{
-		ID:          project.ID.String(),
-		Name:        project.Name,
-		Description: project.Description,
-		Slug:        project.Slug,
-		Status:      project.Status,
-		CreatedAt:   project.CreatedAt,
-		UpdatedAt:   project.UpdatedAt,
-		MemberCount: project.MemberCount,
-	})
+	writeJSON(w, http.StatusOK, struct {
+		projectListItem
+		ActorRole project.Role `json:"my_role,omitempty"`
+	}{ActorRole: found.ActorRole, projectListItem: projectListItem{
+		ID:          found.ID.String(),
+		Name:        found.Name,
+		Description: found.Description,
+		Slug:        found.Slug,
+		Status:      found.Status,
+		CreatedAt:   found.CreatedAt,
+		UpdatedAt:   found.UpdatedAt,
+		MemberCount: found.MemberCount,
+	}})
 }
 
 type assignProjectMemberRequest struct {
@@ -210,7 +213,7 @@ type assignProjectMemberHandler struct {
 
 // POST /api/projects/{projectID}/members assigns a workspace account to the project.
 func (h *assignProjectMemberHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if !requireSuperAdmin(w, r) {
+	if !requireAuthenticated(w, r) {
 		return
 	}
 	projectID, err := uuid.Parse(r.PathValue("projectID"))
@@ -260,7 +263,7 @@ type listProjectMembersHandler struct {
 }
 
 // GET /api/projects/{projectID}/members lists active members.
-// Super admins also see assignments pending workspace signup.
+// Super admins and project admins also see assignments pending workspace signup.
 func (h *listProjectMembersHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	projectID, err := uuid.Parse(r.PathValue("projectID"))
 	if err != nil {

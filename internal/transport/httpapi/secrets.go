@@ -11,36 +11,50 @@ import (
 
 	"sealr/internal/modules/secret"
 	"sealr/internal/modules/user"
+	"sealr/internal/secretwire"
 )
 
 type SecretService interface {
-	CreateEnvironment(context.Context, user.User, uuid.UUID, string) (secret.Environment, error)
+	EnrollDevice(context.Context, user.User, uuid.UUID, secretwire.Enrollment) (secretwire.Device, error)
+	ListEnvironmentDevices(context.Context, user.User, secret.Scope) ([]secretwire.DeviceStatus, error)
+	GetDevice(context.Context, user.User, uuid.UUID, uuid.UUID) (secretwire.Device, error)
+	RevokeDevice(context.Context, user.User, uuid.UUID, uuid.UUID) error
+	PublishDevicePackage(context.Context, user.User, secret.Scope, secretwire.Delivery) error
+	GetDevicePackage(context.Context, user.User, secret.Scope, uuid.UUID) (secretwire.Delivery, error)
+	ReadManagedSecret(context.Context, user.User, secret.Scope, uuid.UUID, secretwire.Operation) (secret.Metadata, secret.SecretInput, error)
+	CreateEnvironment(context.Context, user.User, uuid.UUID, string, bool, bool) (secret.Environment, error)
 	RenameEnvironment(context.Context, user.User, secret.Scope, string) (secret.Environment, error)
 	ListEnvironments(context.Context, user.User, uuid.UUID) ([]secret.Environment, error)
 	ListEnvironmentGrants(context.Context, user.User, secret.Scope) ([]secret.EnvironmentGrant, error)
-	SetEnvironmentGrant(context.Context, user.User, secret.Scope, uuid.UUID, bool) error
+	SetEnvironmentGrant(context.Context, user.User, secret.Scope, uuid.UUID, secret.EnvironmentGrant) error
 	DeleteEnvironmentGrant(context.Context, user.User, secret.Scope, uuid.UUID) error
-	CreateSecret(context.Context, user.User, secret.Scope, string, *string) (secret.Metadata, error)
-	UpdateSecret(context.Context, user.User, secret.Scope, uuid.UUID, *string, *string) (secret.Metadata, error)
-	DeleteSecret(context.Context, user.User, secret.Scope, uuid.UUID) error
+	CreateSecret(context.Context, user.User, secret.Scope, string, secret.SecretInput) (secret.Metadata, error)
+	UpdateSecret(context.Context, user.User, secret.Scope, uuid.UUID, *string, secret.SecretInput) (secret.Metadata, error)
+	DeleteSecret(context.Context, user.User, secret.Scope, uuid.UUID, *secretwire.Operation) error
 	ListSecrets(context.Context, user.User, secret.Scope) ([]secret.Metadata, error)
 	ListSecretsPage(context.Context, user.User, secret.Scope, secret.ListSecretsInput) ([]secret.Metadata, int, error)
 	ListSecretHistory(context.Context, user.User, secret.Scope, *uuid.UUID, int64, int) ([]secret.HistoryEntry, error)
 	GetSecretHistoryValues(context.Context, user.User, secret.Scope, int64) (secret.HistoryValues, error)
-	GetSecret(context.Context, user.User, secret.Scope, uuid.UUID) (secret.Metadata, string, error)
+	GetSecret(context.Context, user.User, secret.Scope, uuid.UUID, bool) (secret.Metadata, secret.SecretInput, error)
 }
 
 type environmentResponse struct {
-	ID        uuid.UUID `json:"id"`
-	ProjectID uuid.UUID `json:"project_id"`
-	Name      string    `json:"name"`
-	CreatedAt time.Time `json:"created_at"`
-	CanAdd    bool      `json:"can_add"`
+	ID              uuid.UUID `json:"id"`
+	ProjectID       uuid.UUID `json:"project_id"`
+	Name            string    `json:"name"`
+	CreatedAt       time.Time `json:"created_at"`
+	CanAdd          bool      `json:"can_add"`
+	CanUpdate       bool      `json:"can_update"`
+	CanDelete       bool      `json:"can_delete"`
+	ClientEncrypted bool      `json:"client_encrypted"`
+	ManagedKeys     bool      `json:"managed_keys"`
 }
 
 type environmentGrantResponse struct {
-	UserID uuid.UUID `json:"user_id"`
-	CanAdd bool      `json:"add"`
+	UserID    uuid.UUID `json:"user_id"`
+	CanAdd    bool      `json:"add"`
+	CanUpdate bool      `json:"update"`
+	CanDelete bool      `json:"delete"`
 }
 
 type environmentRequest struct {
@@ -55,19 +69,22 @@ type secretResponse struct {
 
 type secretValueResponse struct {
 	secretResponse
-	Value string `json:"value"`
+	Value      *string           `json:"value,omitempty"`
+	Ciphertext []byte            `json:"ciphertext,omitempty"`
+	Proof      *secretwire.Proof `json:"proof,omitempty"`
 }
 
 type secretHistoryResponse struct {
-	ID          int64     `json:"id,string"`
-	SecretID    uuid.UUID `json:"secret_id"`
-	Action      string    `json:"action"`
-	ActorID     uuid.UUID `json:"actor_id"`
-	ActorName   string    `json:"actor_name"`
-	ActorEmail  string    `json:"actor_email"`
-	ChangedAt   time.Time `json:"changed_at"`
-	PreviousKey *string   `json:"previous_key"`
-	CurrentKey  *string   `json:"current_key"`
+	ID          int64             `json:"id,string"`
+	SecretID    uuid.UUID         `json:"secret_id"`
+	Action      string            `json:"action"`
+	ActorID     uuid.UUID         `json:"actor_id"`
+	ActorName   string            `json:"actor_name"`
+	ActorEmail  string            `json:"actor_email"`
+	ChangedAt   time.Time         `json:"changed_at"`
+	PreviousKey *string           `json:"previous_key"`
+	CurrentKey  *string           `json:"current_key"`
+	Proof       *secretwire.Proof `json:"device_proof,omitempty"`
 }
 
 func registerSecretRoutes(group *routerGroup, service SecretService) {
@@ -76,6 +93,14 @@ func registerSecretRoutes(group *routerGroup, service SecretService) {
 	const environment = environments + "/{environmentID}"
 	const grants = environment + "/members/{userID}"
 	const secrets = environment + "/secrets"
+	const devices = "/projects/{projectID}/secret-devices"
+	group.handle("POST", devices, secretRoute(h.enrollDevice))
+	group.handle("GET", devices+"/{deviceID}", secretRoute(h.getDevice))
+	group.handle("DELETE", devices+"/{deviceID}", secretRoute(h.revokeDevice))
+	group.handle("GET", environment+"/devices", secretRoute(h.listEnvironmentDevices))
+	group.handle("PUT", environment+"/device-packages", secretRoute(h.publishDevicePackage))
+	group.handle("GET", environment+"/device-packages/{deviceID}", secretRoute(h.getDevicePackage))
+	group.handle("POST", secrets+"/{secretID}/ciphertext", secretRoute(h.readManagedSecret))
 	const history = environment + "/secret-history"
 	group.handle("GET", history, secretRoute(h.listSecretHistory))
 	group.handle("GET", history+"/{eventID}/values", secretRoute(h.getSecretHistoryValues))
@@ -122,11 +147,15 @@ func secretRoute(handler func(http.ResponseWriter, *http.Request, user.User, sec
 }
 
 func (h *secretsHandler) createEnvironment(w http.ResponseWriter, r *http.Request, actor user.User, scope secret.Scope) error {
-	var request environmentRequest
+	var request struct {
+		environmentRequest
+		ClientEncrypted bool `json:"client_encrypted"`
+		ManagedKeys     bool `json:"managed_keys"`
+	}
 	if !decodeStrictJSON(w, r, &request) {
 		return nil
 	}
-	env, err := h.service.CreateEnvironment(r.Context(), actor, scope.ProjectID, request.Name)
+	env, err := h.service.CreateEnvironment(r.Context(), actor, scope.ProjectID, request.Name, request.ClientEncrypted, request.ManagedKeys)
 	if err != nil {
 		return err
 	}
@@ -179,7 +208,9 @@ func (h *secretsHandler) setGrant(w http.ResponseWriter, r *http.Request, actor 
 		return nil
 	}
 	var request struct {
-		Add *bool `json:"add"`
+		Add    *bool `json:"add"`
+		Update *bool `json:"update"`
+		Delete *bool `json:"delete"`
 	}
 	if !decodeStrictJSON(w, r, &request) {
 		return nil
@@ -188,7 +219,15 @@ func (h *secretsHandler) setGrant(w http.ResponseWriter, r *http.Request, actor 
 		writeError(w, http.StatusBadRequest, "invalid_request", "The add field must be a boolean.")
 		return nil
 	}
-	if err := h.service.SetEnvironmentGrant(r.Context(), actor, scope, id, *request.Add); err != nil {
+	grant := secret.EnvironmentGrant{CanAdd: *request.Add}
+	if request.Update == nil && request.Delete == nil {
+		// Older clients used Add for all write operations.
+		grant.CanUpdate, grant.CanDelete = grant.CanAdd, grant.CanAdd
+	} else {
+		grant.CanUpdate = request.Update != nil && *request.Update
+		grant.CanDelete = request.Delete != nil && *request.Delete
+	}
+	if err := h.service.SetEnvironmentGrant(r.Context(), actor, scope, id, grant); err != nil {
 		return err
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -209,13 +248,16 @@ func (h *secretsHandler) deleteGrant(w http.ResponseWriter, r *http.Request, act
 
 func (h *secretsHandler) createSecret(w http.ResponseWriter, r *http.Request, actor user.User, scope secret.Scope) error {
 	var request struct {
-		Key   string  `json:"key"`
-		Value *string `json:"value"`
+		Key            string                `json:"key"`
+		Value          *string               `json:"value"`
+		Ciphertext     []byte                `json:"ciphertext"`
+		KeyFingerprint []byte                `json:"key_fingerprint"`
+		Operation      *secretwire.Operation `json:"operation"`
 	}
 	if !decodeStrictJSON(w, r, &request) {
 		return nil
 	}
-	entry, err := h.service.CreateSecret(r.Context(), actor, scope, request.Key, request.Value)
+	entry, err := h.service.CreateSecret(r.Context(), actor, scope, request.Key, secret.SecretInput{Value: request.Value, Ciphertext: request.Ciphertext, KeyFingerprint: request.KeyFingerprint, Operation: request.Operation})
 	if err != nil {
 		return err
 	}
@@ -229,13 +271,16 @@ func (h *secretsHandler) updateSecret(w http.ResponseWriter, r *http.Request, ac
 		return nil
 	}
 	var request struct {
-		Key   *string `json:"key"`
-		Value *string `json:"value"`
+		Key            *string               `json:"key"`
+		Value          *string               `json:"value"`
+		Ciphertext     []byte                `json:"ciphertext"`
+		KeyFingerprint []byte                `json:"key_fingerprint"`
+		Operation      *secretwire.Operation `json:"operation"`
 	}
 	if !decodeStrictJSON(w, r, &request) {
 		return nil
 	}
-	entry, err := h.service.UpdateSecret(r.Context(), actor, scope, id, request.Key, request.Value)
+	entry, err := h.service.UpdateSecret(r.Context(), actor, scope, id, request.Key, secret.SecretInput{Value: request.Value, Ciphertext: request.Ciphertext, KeyFingerprint: request.KeyFingerprint, Operation: request.Operation})
 	if err != nil {
 		return err
 	}
@@ -248,7 +293,14 @@ func (h *secretsHandler) deleteSecret(w http.ResponseWriter, r *http.Request, ac
 	if !ok {
 		return nil
 	}
-	if err := h.service.DeleteSecret(r.Context(), actor, scope, id); err != nil {
+	var op *secretwire.Operation
+	if r.ContentLength != 0 {
+		op = &secretwire.Operation{}
+		if !decodeStrictJSON(w, r, op) {
+			return nil
+		}
+	}
+	if err := h.service.DeleteSecret(r.Context(), actor, scope, id, op); err != nil {
 		return err
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -280,11 +332,11 @@ func (h *secretsHandler) getSecret(w http.ResponseWriter, r *http.Request, actor
 	if !ok {
 		return nil
 	}
-	entry, value, err := h.service.GetSecret(r.Context(), actor, scope, id)
+	entry, value, err := h.service.GetSecret(r.Context(), actor, scope, id, r.URL.Query().Get("ciphertext") == "1")
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, secretValueResponse{secretResponse: secretResponse(entry), Value: value})
+	writeJSON(w, http.StatusOK, secretValueResponse{secretResponse: secretResponse(entry), Value: value.Value, Ciphertext: value.Ciphertext})
 	return nil
 }
 
@@ -363,6 +415,14 @@ func writeSecretError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusNotFound, "not_found", "Environment, project member or secret not found.")
 	case errors.Is(err, secret.ErrEnvironmentExists), errors.Is(err, secret.ErrSecretExists):
 		writeError(w, http.StatusConflict, "already_exists", err.Error())
+	case errors.Is(err, secret.ErrDeviceProof):
+		writeError(w, http.StatusForbidden, "device_proof", err.Error())
+	case errors.Is(err, secret.ErrRevision):
+		writeError(w, http.StatusConflict, "revision_conflict", err.Error())
+	case errors.Is(err, secret.ErrClientKeyMismatch):
+		writeError(w, http.StatusConflict, "client_key_mismatch", err.Error())
+	case errors.Is(err, secret.ErrEncryptionMode):
+		writeError(w, http.StatusConflict, "encryption_mode", err.Error())
 	case errors.Is(err, secret.ErrInvalidName), errors.Is(err, secret.ErrInvalidKey), errors.Is(err, secret.ErrInvalidValue):
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 	case errors.Is(err, secret.ErrNoChanges):

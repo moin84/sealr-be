@@ -23,9 +23,36 @@ func NewAccessRepository(pool *pgxpool.Pool) *AccessRepository {
 	return &AccessRepository{pool: pool}
 }
 
-func (r *AccessRepository) Assign(ctx context.Context, input project.Assignment) (project.Membership, error) {
+func (r *AccessRepository) Assign(ctx context.Context, input project.Assignment, projectAdminID uuid.UUID) (project.Membership, error) {
+	var result project.Membership
+	err := pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
+		if projectAdminID != uuid.Nil {
+			var allowed bool
+			err := tx.QueryRow(ctx, `
+				SELECT true FROM project_members m JOIN users u ON u.id = m.user_id
+				WHERE m.project_id = $1 AND m.user_id = $2
+				  AND m.role = 'project_admin' AND u.role = 'user' AND u.status = 'active'
+				FOR SHARE OF m, u`, input.ProjectID, projectAdminID).Scan(&allowed)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return project.ErrForbidden
+			}
+			if err != nil {
+				return err
+			}
+		}
+		var err error
+		result, err = assignMember(ctx, tx, input)
+		return err
+	})
+	if err != nil {
+		return project.Membership{}, err
+	}
+	return result, nil
+}
+
+func assignMember(ctx context.Context, tx pgx.Tx, input project.Assignment) (project.Membership, error) {
 	var role string
-	err := r.pool.QueryRow(ctx, `SELECT role FROM users WHERE email = $1`, input.Email).Scan(&role)
+	err := tx.QueryRow(ctx, `SELECT role FROM users WHERE email = $1`, input.Email).Scan(&role)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return project.Membership{}, project.ErrAccountUnavailable
 	}
@@ -53,7 +80,7 @@ func (r *AccessRepository) Assign(ctx context.Context, input project.Assignment)
 		       m.created_at, m.updated_at, CASE WHEN t.status = 'pending' THEN t.code_expires_at END
 		FROM assigned m JOIN target t ON t.id = m.user_id`
 
-	result, err := scanMembership(r.pool.QueryRow(ctx, query,
+	result, err := scanMembership(tx.QueryRow(ctx, query,
 		input.ProjectID, input.Email, input.Role,
 		input.Permissions.View, input.Permissions.Update, input.Permissions.Add, input.Permissions.Delete))
 	if errors.Is(err, pgx.ErrNoRows) {

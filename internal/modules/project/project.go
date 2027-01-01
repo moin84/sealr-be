@@ -22,6 +22,7 @@ type Project struct {
 	Slug        string
 	Status      string
 	MemberCount int
+	ActorRole   Role
 	CreatedAt   time.Time
 	UpdatedAt   time.Time
 }
